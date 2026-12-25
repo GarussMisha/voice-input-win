@@ -1,0 +1,17 @@
+{
+  "model_dir": "models/sherpa-onnx-streaming-zipformer-small-ru-vosk-int8-2025-08-16",
+  "hotkey": "ctrl+alt+space",
+  "language": "ru",
+  "insert_mode": "live",
+  "num_threads": 2,
+  "input_device": "default",
+  "input_gain": 1.5,
+  "tail_padding_sec": 0.8,
+  "max_duration_sec": 120,
+  "tray": true,
+  "show_partials": true,
+  "refiner_enabled": true,
+  "refiner_model_dir": "models/gigaam-v4-e2e-rnnt-int8",
+  "voice_commands_enabled": true,
+  "log_text": false
+}

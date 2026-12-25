@@ -1,0 +1,302 @@
+"""Вставка распознанного текста в активное поле ввода (Windows SendInput / буфер обмена)."""
+
+from __future__ import annotations
+
+import bisect
+import ctypes
+import time
+from ctypes import wintypes
+
+
+def _normalize_newlines(text: str) -> str:
+    """Один перевод строки — одно нажатие Enter (CRLF и одиночный CR тоже)."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _drop_utf16_tail(text: str, units: int) -> str:
+    """Убирает с конца строки примерно units единиц UTF-16 (целыми символами)."""
+    if units <= 0 or not text:
+        return text
+    removed = 0
+    index = len(text)
+    while index > 0 and removed < units:
+        index -= 1
+        removed += utf16_units(text[index])
+    return text[:index]
+
+
+def utf16_units(text: str) -> int:
+    """Длина строки в единицах UTF-16 (именно столько Backspace нужно для её удаления)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def diff_edits(old: str, new: str) -> tuple[int, str]:
+    """Возвращает (сколько Backspace нажать, какой текст допечатать), чтобы old -> new.
+
+    Общий префикс не перепечатывается: при потоковых обновлениях обычно меняется
+    только хвост, а при дописывании новых слов — вообще ничего не удаляется.
+    """
+    common = 0
+    limit = min(len(old), len(new))
+    while common < limit and old[common] == new[common]:
+        common += 1
+    return utf16_units(old[common:]), new[common:]
+
+
+# --- Win32 structures for SendInput -----------------------------------------
+
+ULONG_PTR = ctypes.c_size_t
+
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+VK_BACK = 0x08
+VK_RETURN = 0x0D
+VK_TAB = 0x09
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int)
+_user32.SendInput.restype = wintypes.UINT
+
+
+def _key_event(vk: int = 0, scan: int = 0, flags: int = 0) -> INPUT:
+    ev = INPUT()
+    ev.type = INPUT_KEYBOARD
+    ev.ki = KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0)
+    return ev
+
+
+class InjectionError(OSError):
+    """SendInput вставил события частично или был заблокирован (например, UIPI)."""
+
+    def __init__(self, errno_code: int, message: str, *, completed_events: int = 0):
+        super().__init__(errno_code, message)
+        self.completed_events = max(0, int(completed_events))
+        self.typed_chars = 0
+        self.removed_units = 0
+
+
+def _send_events(events: list[INPUT], chunk_size: int = 64) -> None:
+    """Отправляет события в активное окно. Бросает InjectionError, если SendInput заблокирован."""
+    for start in range(0, len(events), chunk_size):
+        chunk = events[start : start + chunk_size]
+        array = (INPUT * len(chunk))(*chunk)
+        sent = _user32.SendInput(len(chunk), array, ctypes.sizeof(INPUT))
+        if sent != len(chunk):
+            err = ctypes.get_last_error()
+            completed = start + max(0, min(int(sent), len(chunk)))
+            raise InjectionError(
+                err,
+                f"SendInput вставил только {completed} из {len(events)} событий "
+                f"(код {err}; часто это значит, что активное окно запущено от администратора)",
+                completed_events=completed,
+            )
+
+
+def _press_vk(vk: int) -> list[INPUT]:
+    return [
+        _key_event(vk=vk, scan=0, flags=0),
+        _key_event(vk=vk, scan=0, flags=KEYEVENTF_KEYUP),
+    ]
+
+
+def _unicode_char_events(text: str) -> list[INPUT]:
+    events: list[INPUT] = []
+    raw = text.encode("utf-16-le")
+    for i in range(0, len(raw), 2):
+        unit = raw[i] | (raw[i + 1] << 8)
+        events.append(_key_event(scan=unit, flags=KEYEVENTF_UNICODE))
+        events.append(_key_event(scan=unit, flags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
+    return events
+
+
+class SendInputBackend:
+    """Печатает текст в активное поле через синтетические нажатия клавиш."""
+
+    def backspace(self, count: int) -> None:
+        if count <= 0:
+            return
+        events: list[INPUT] = []
+        for _ in range(count):
+            events.extend(_press_vk(VK_BACK))
+        try:
+            _send_events(events)
+        except InjectionError as exc:
+            exc.removed_units = min(count, exc.completed_events // 2)
+            raise
+
+    def type_text(self, text: str) -> None:
+        if not text:
+            return
+        text = _normalize_newlines(text)
+        events: list[INPUT] = []
+        boundaries: list[int] = []
+        for ch in text:
+            if ch == "\n":
+                events.extend(_press_vk(VK_RETURN))
+            elif ch == "\t":
+                events.extend(_press_vk(VK_TAB))
+            else:
+                events.extend(_unicode_char_events(ch))
+            boundaries.append(len(events))
+        try:
+            _send_events(events)
+        except InjectionError as exc:
+            exc.typed_chars = bisect.bisect_right(boundaries, exc.completed_events)
+            raise
+
+
+# --- Clipboard ---------------------------------------------------------------
+
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32.GlobalAlloc.argtypes = (wintypes.UINT, ctypes.c_size_t)
+_kernel32.GlobalAlloc.restype = ctypes.c_void_p
+_kernel32.GlobalLock.argtypes = (ctypes.c_void_p,)
+_kernel32.GlobalLock.restype = ctypes.c_void_p
+_kernel32.GlobalUnlock.argtypes = (ctypes.c_void_p,)
+_kernel32.GlobalFree.argtypes = (ctypes.c_void_p,)
+_kernel32.GlobalFree.restype = ctypes.c_void_p
+_user32.OpenClipboard.argtypes = (wintypes.HWND,)
+_user32.OpenClipboard.restype = wintypes.BOOL
+_user32.EmptyClipboard.restype = wintypes.BOOL
+_user32.SetClipboardData.argtypes = (wintypes.UINT, ctypes.c_void_p)
+_user32.SetClipboardData.restype = ctypes.c_void_p
+_user32.CloseClipboard.restype = wintypes.BOOL
+
+
+def set_clipboard_text(text: str) -> None:
+    """Кладёт текст в буфер обмена Windows (CF_UNICODETEXT)."""
+    data = (text + "\0").encode("utf-16-le")
+    for _ in range(15):
+        if _user32.OpenClipboard(None):
+            break
+        time.sleep(0.03)
+    else:
+        raise OSError("Не удалось открыть буфер обмена (занят другим приложением)")
+
+    handle = None
+    try:
+        if not _user32.EmptyClipboard():
+            raise OSError(ctypes.get_last_error(), "EmptyClipboard завершился ошибкой")
+        handle = _kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+        if not handle:
+            raise OSError(ctypes.get_last_error(), "GlobalAlloc завершился ошибкой")
+        ptr = _kernel32.GlobalLock(handle)
+        if not ptr:
+            raise OSError(ctypes.get_last_error(), "GlobalLock завершился ошибкой")
+        ctypes.memmove(ptr, data, len(data))
+        _kernel32.GlobalUnlock(handle)
+        if not _user32.SetClipboardData(CF_UNICODETEXT, handle):
+            raise OSError(ctypes.get_last_error(), "SetClipboardData завершился ошибкой")
+        handle = None  # буфер обмена забрал владение
+    finally:
+        _user32.CloseClipboard()
+        if handle:
+            _kernel32.GlobalFree(handle)
+
+
+# --- TextInjector ------------------------------------------------------------
+
+
+class TextInjector:
+    """Следит за уже вставленным текстом и обновляет поле ввода.
+
+    Режимы:
+      live      — текст появляется в поле по мере распознавания (частичные
+                  гипотезы заменяются через Backspace).
+      on_stop   — поле не трогается до остановки, затем вставляется финальный текст.
+      clipboard — финальный текст только копируется в буфер обмена.
+    """
+
+    def __init__(self, mode: str = "live", backend: SendInputBackend | None = None):
+        self.mode = mode
+        self.backend = backend or SendInputBackend()
+        self.inserted = ""
+
+    def reset(self) -> None:
+        self.inserted = ""
+
+    def update(self, text: str, final: bool = False) -> None:
+        if self.mode == "clipboard":
+            if final and text.strip():
+                set_clipboard_text(text)
+            return
+        if self.mode == "on_stop" and not final:
+            return
+        text = _normalize_newlines(text)
+        if text == self.inserted:
+            return
+        old = self.inserted
+        backspaces, suffix = diff_edits(old, text)
+        prefix_len = len(text) - len(suffix)
+        if backspaces:
+            try:
+                self.backend.backspace(backspaces)
+            except Exception as exc:
+                removed = getattr(exc, "removed_units", 0)
+                if removed:
+                    self.inserted = _drop_utf16_tail(old, min(int(removed), backspaces))
+                raise
+            # Хвост старого текста уже удалён — фиксируем фактическое состояние,
+            # даже если следующим шагом type_text упадёт.
+            self.inserted = text[:prefix_len]
+        if suffix:
+            try:
+                self.backend.type_text(suffix)
+            except Exception as exc:
+                typed = getattr(exc, "typed_chars", 0)
+                if typed:
+                    typed = max(0, min(int(typed), len(suffix)))
+                    self.inserted += suffix[:typed]
+                raise
+        self.inserted = text
+
+    def undo(self) -> None:
+        """Удаляет из поля всё, что успели вставить в текущей сессии."""
+        if not self.inserted:
+            return
+        count = utf16_units(self.inserted)
+        self.backend.backspace(count)
+        self.inserted = ""

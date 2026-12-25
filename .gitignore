@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Виртуальные окружения
+.venv/
+.venv-refiner/
+venv/
+env/
+
+# Скачанные модели (их заново скачивает download_model.py / start.bat)
+models/
+
+# Логи и временные файлы (могут содержать приватные данные)
+*.log
+*.tmp
+*.part
+*.trim.tmp
+
+# IDE и ОС
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
