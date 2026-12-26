@@ -659,6 +659,13 @@ class VoiceInputApp:
             session.request_cancel()
             self._set_state("finishing", tray_state="finishing", status="отмена…")
 
+    @staticmethod
+    def _with_trailing_space(text: str) -> str:
+        """Добавляет пробел в конец диктовки, чтобы следующая не прилипала к ней."""
+        if not text or text.endswith((" ", "\t", "\n", "\r")):
+            return text
+        return text + " "
+
     def _log_text_result(self, message: str, text: str) -> None:
         # По умолчанию текст диктовки в лог не пишем (приватность).
         if self.config.log_text:
@@ -672,9 +679,10 @@ class VoiceInputApp:
             return
         assert self._injector is not None
         mode = self.config.insert_mode
+        insert_text = text if mode == "clipboard" else self._with_trailing_space(text)
         failed = False
         try:
-            self._injector.update(text, final=True)
+            self._injector.update(insert_text, final=True)
         except OSError as exc:
             failed = True
             log.error("Не удалось вставить итоговый текст: %s", exc)
@@ -695,7 +703,7 @@ class VoiceInputApp:
                     self._log_text_result("Текст скопирован в буфер обмена", text)
                     self._notify("Текст скопирован в буфер обмена.")
                 else:
-                    self._log_text_result("Текст вставлен", text)
+                    self._log_text_result("Текст вставлен", insert_text)
             else:
                 log.info("Речь не распознана — пустой результат.")
         self._finish_state()

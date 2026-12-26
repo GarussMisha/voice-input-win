@@ -1789,6 +1789,43 @@ class AppTests(unittest.TestCase):
         app._notify.assert_called_once()
         self.assertEqual(app._notify.call_args.args[1], "Ошибка вставки")
 
+    def test_final_insert_adds_trailing_space(self) -> None:
+        from voice_input.app import VoiceInputApp
+        from voice_input.config import Config
+
+        class DummySession:
+            id = 78
+
+        backend = FakeBackend()
+        app = VoiceInputApp(Config(model_dir=Path("."), insert_mode="live"))
+        app._injector = TextInjector("live", backend=backend)
+        app._session = DummySession()  # type: ignore[assignment]
+        app._handle_final(78, "привет мир")
+        self.assertEqual(backend.text, "привет мир ")
+
+        backend2 = FakeBackend()
+        app._injector = TextInjector("on_stop", backend=backend2)
+        app._session = DummySession()  # type: ignore[assignment]
+        app._handle_final(78, "перенос строки\n")
+        self.assertEqual(backend2.text, "перенос строки\n")
+        app._session = DummySession()  # type: ignore[assignment]
+        app._handle_final(78, "")
+        self.assertEqual(backend2.text, "перенос строки\n")
+
+    def test_clipboard_final_has_no_extra_space(self) -> None:
+        from voice_input.app import VoiceInputApp
+        from voice_input.config import Config
+
+        class DummySession:
+            id = 79
+
+        app = VoiceInputApp(Config(model_dir=Path("."), insert_mode="clipboard"))
+        app._injector = TextInjector("clipboard", backend=FakeBackend())
+        app._session = DummySession()  # type: ignore[assignment]
+        with mock.patch("voice_input.text_ops.set_clipboard_text") as set_clip:
+            app._handle_final(79, "привет")
+        set_clip.assert_called_once_with("привет")
+
     def test_start_recording_flashes_tray(self) -> None:
         from voice_input.app import VoiceInputApp
         from voice_input.config import Config
