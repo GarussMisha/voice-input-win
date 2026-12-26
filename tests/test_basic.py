@@ -38,8 +38,13 @@ from voice_input.hotkeys import (
 )
 from voice_input.text_ops import (
     KEYEVENTF_KEYUP,
+    VK_CONTROL,
+    VK_LEFT,
     VK_RETURN,
+    VK_RIGHT,
     VK_SHIFT,
+    VK_V,
+    InjectionError,
     SendInputBackend,
     TextInjector,
     diff_edits,
@@ -62,6 +67,53 @@ class FakeBackend:
         if text:
             self.calls.append(("type", text))
             self.text += text
+
+
+class FastFakeBackend(FakeBackend):
+    """Фейковый backend с выделением и вставкой через буфер обмена."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.selected = 0
+        self.collapsed = 0
+        self.paste_error: BaseException | None = None
+
+    def select_left(self, count: int) -> None:
+        self.calls.append(("select", count))
+        self.selected += count
+
+    def collapse_selection(self) -> None:
+        self.calls.append(("collapse",))
+        self.collapsed += 1
+        self.selected = 0
+
+    def _replace_selected(self, text: str) -> None:
+        if self.selected:
+            self.text = self.text[: len(self.text) - self.selected] + text
+            self.selected = 0
+        else:
+            self.text += text
+
+    def paste_text(self, text: str) -> None:
+        if self.paste_error is not None:
+            error = self.paste_error
+            self.paste_error = None
+            raise error
+        self.calls.append(("paste", text))
+        self._replace_selected(text)
+
+    def delete_selection(self) -> None:
+        self.calls.append(("delete_sel",))
+        if not self.selected:
+            raise AssertionError("delete_selection без выделения")
+        self._replace_selected("")
+
+    def type_text(self, text: str) -> None:
+        if self.selected:
+            self.calls.append(("type", text))
+            self._replace_selected(text)
+        else:
+            super().type_text(text)
 
 
 class DiffEditsTests(unittest.TestCase):
@@ -198,6 +250,210 @@ class TextInjectorTests(unittest.TestCase):
         self.assertEqual(injector.backend.newline_mode, "shift_enter")
         injector.newline_mode = "enter"
         self.assertEqual(injector.backend.newline_mode, "enter")
+
+    def test_clipboard_replace_selects_draft_tail_and_pastes_final(self) -> None:
+        backend = FastFakeBackend()
+        injector = TextInjector("live", backend=backend, replace_method="clipboard")
+        backend.text = "существующий текст: "
+        draft = "черновик zipformer который надо заменить"
+        injector.update(draft, final=False)
+        backend.calls.clear()
+
+        final = "Черновик GigaAM, который надо заменить!"
+        injector.update(final, final=True)
+
+        self.assertEqual(backend.text, "существующий текст: " + final)
+        self.assertEqual(injector.inserted, final)
+        self.assertEqual(
+            backend.calls,
+            [
+                ("select", utf16_units(draft)),
+                ("paste", final),
+            ],
+        )
+        self.assertEqual(backend.selected, 0)
+        self.assertEqual(backend.collapsed, 0)
+
+    def test_clipboard_replace_short_or_intermediate_uses_backspace(self) -> None:
+        backend = FastFakeBackend()
+        injector = TextInjector("live", backend=backend, replace_method="clipboard")
+        injector.update("привет", final=False)
+        backend.calls.clear()
+
+        injector.update("Привет!", final=True)
+        self.assertEqual(backend.text, "Привет!")
+        self.assertEqual([name for name, _ in backend.calls], ["bs", "type"])
+
+        # Промежуточные обновления длинного черновика тоже идут старым путём.
+        backend2 = FastFakeBackend()
+        injector2 = TextInjector("live", backend=backend2, replace_method="clipboard")
+        injector2.update("а" * 50 + " раз", final=False)
+        backend2.calls.clear()
+        injector2.update("б" * 50 + " два", final=False)
+        self.assertEqual([name for name, _ in backend2.calls], ["bs", "type"])
+        self.assertEqual(backend2.text, "б" * 50 + " два")
+
+    def test_clipboard_replace_append_only_pastes_suffix_without_selection(self) -> None:
+        backend = FastFakeBackend()
+        injector = TextInjector("live", backend=backend, replace_method="clipboard")
+        existing = "начало: "
+        backend.text = existing
+        draft = "старый текст"
+        injector.update(draft, final=False)
+
+        suffix = " и длинное продолжение, которого ещё не было в поле"
+        final = draft + suffix
+        injector.update(final, final=True)
+        self.assertEqual(backend.text, existing + final)
+        self.assertEqual(injector.inserted, final)
+        self.assertEqual(backend.calls, [("type", draft), ("paste", suffix)])
+        self.assertEqual(backend.selected, 0)
+        self.assertEqual(backend.collapsed, 0)
+
+    def test_clipboard_replace_falls_back_to_typing_when_clipboard_unavailable(self) -> None:
+        backend = FastFakeBackend()
+        injector = TextInjector("live", backend=backend, replace_method="clipboard")
+        backend.text = "начало: "
+        draft = "длинный черновик zipformer, который нужно заменить целиком"
+        injector.update(draft, final=False)
+        backend.calls.clear()
+        backend.paste_error = OSError("буфер обмена занят")
+
+        final = "Длинный черновик GigaAM, который нужно заменить целиком!"
+        injector.update(final, final=True)
+
+        self.assertEqual(backend.text, "начало: " + final)
+        self.assertEqual(injector.inserted, final)
+        self.assertEqual(
+            backend.calls,
+            [("select", utf16_units(draft)), ("type", final)],
+        )
+        self.assertEqual(backend.selected, 0)
+        self.assertEqual(backend.collapsed, 0)
+
+    def test_clipboard_replace_paste_failure_collapses_selection_for_safe_undo(self) -> None:
+        backend = FastFakeBackend()
+        injector = TextInjector("live", backend=backend, replace_method="clipboard")
+        backend.text = "начало: "
+        draft = "длинный черновик zipformer, который нужно заменить целиком"
+        injector.update(draft, final=False)
+        backend.calls.clear()
+        backend.paste_error = InjectionError(5, "SendInput blocked", completed_events=0)
+
+        final = "Длинный черновик GigaAM, который нужно заменить целиком!"
+        with self.assertRaises(InjectionError):
+            injector.update(final, final=True)
+
+        self.assertEqual(backend.text, "начало: " + draft)
+        self.assertEqual(backend.selected, 0)
+        self.assertEqual(backend.collapsed, 1)
+        self.assertEqual(injector.inserted, draft)
+
+        # После снятия выделения undo безопасно удаляет только черновик.
+        injector.undo()
+        self.assertEqual(backend.text, "начало: ")
+
+    def test_clipboard_replace_deletion_only_selects_and_deletes_once(self) -> None:
+        backend = FastFakeBackend()
+        injector = TextInjector("live", backend=backend, replace_method="clipboard")
+        backend.text = "начало: "
+        injector.update("x" * 60, final=False)
+        backend.calls.clear()
+
+        final = "x" * 10
+        injector.update(final, final=True)
+        self.assertEqual(backend.text, "начало: " + final)
+        self.assertEqual(injector.inserted, final)
+        self.assertEqual(backend.calls, [("select", 50), ("delete_sel",)])
+        self.assertEqual(backend.selected, 0)
+
+    def test_send_input_select_and_paste_events(self) -> None:
+        raw_backend = SendInputBackend(clipboard_restore_delay=0.01)
+        with mock.patch("voice_input.text_ops._send_events") as send:
+            raw_backend.select_left(3)
+        events = send.call_args.args[0]
+        self.assertEqual(len(events), 8)
+        self.assertEqual((int(events[0].ki.wVk), int(events[0].ki.dwFlags)), (VK_SHIFT, 0))
+        for index in range(3):
+            down, up = events[1 + 2 * index], events[2 + 2 * index]
+            self.assertEqual((int(down.ki.wVk), int(down.ki.dwFlags)), (VK_LEFT, 0))
+            self.assertEqual((int(up.ki.wVk), int(up.ki.dwFlags)), (VK_LEFT, KEYEVENTF_KEYUP))
+        self.assertEqual(
+            (int(events[-1].ki.wVk), int(events[-1].ki.dwFlags)),
+            (VK_SHIFT, KEYEVENTF_KEYUP),
+        )
+
+        with mock.patch("voice_input.text_ops.get_clipboard_text", return_value="старое"), \
+             mock.patch("voice_input.text_ops.set_clipboard_text") as set_clip, \
+             mock.patch("voice_input.text_ops._send_events") as send, \
+             mock.patch("voice_input.text_ops.time.sleep") as sleep:
+            raw_backend.paste_text("новое")
+        self.assertEqual(set_clip.call_args_list, [mock.call("новое"), mock.call("старое")])
+        sleep.assert_called_once_with(0.01)
+        events = send.call_args.args[0]
+        self.assertEqual(
+            [(int(e.ki.wVk), int(e.ki.dwFlags)) for e in events],
+            [
+                (VK_CONTROL, 0),
+                (VK_V, 0),
+                (VK_V, KEYEVENTF_KEYUP),
+                (VK_CONTROL, KEYEVENTF_KEYUP),
+            ],
+        )
+
+        # Если прежнего текста в буфере не было, возвращать нечего.
+        with mock.patch("voice_input.text_ops.get_clipboard_text", return_value=None), \
+             mock.patch("voice_input.text_ops.set_clipboard_text") as set_clip, \
+             mock.patch("voice_input.text_ops._send_events"), \
+             mock.patch("voice_input.text_ops.time.sleep") as sleep:
+            raw_backend.paste_text("новое")
+        set_clip.assert_called_once_with("новое")
+        sleep.assert_not_called()
+
+        # При сбое SendInput буфер возвращается сразу, без ожидания.
+        with mock.patch("voice_input.text_ops.get_clipboard_text", return_value="старое"), \
+             mock.patch("voice_input.text_ops.set_clipboard_text") as set_clip, \
+             mock.patch(
+                 "voice_input.text_ops._send_events",
+                 side_effect=[InjectionError(5, "blocked"), None],
+             ), \
+             mock.patch("voice_input.text_ops.time.sleep") as sleep:
+            with self.assertRaises(InjectionError):
+                raw_backend.paste_text("новое")
+        self.assertEqual(set_clip.call_args_list, [mock.call("новое"), mock.call("старое")])
+        sleep.assert_not_called()
+
+        # Если Ctrl и V уже успели нажаться, считаем вставку выполненной и ждём перед возвратом буфера.
+        with mock.patch("voice_input.text_ops.get_clipboard_text", return_value="старое"), \
+             mock.patch("voice_input.text_ops.set_clipboard_text") as set_clip, \
+             mock.patch(
+                 "voice_input.text_ops._send_events",
+                 side_effect=[InjectionError(5, "blocked", completed_events=2), None],
+             ), \
+             mock.patch("voice_input.text_ops.time.sleep") as sleep:
+            raw_backend.paste_text("новое")
+        self.assertEqual(set_clip.call_args_list, [mock.call("новое"), mock.call("старое")])
+        sleep.assert_called_once_with(0.01)
+
+    def test_send_input_select_failure_releases_shift_and_collapses(self) -> None:
+        raw_backend = SendInputBackend()
+        with mock.patch(
+            "voice_input.text_ops._send_events",
+            side_effect=[InjectionError(5, "blocked"), None, None],
+        ) as send:
+            with self.assertRaises(InjectionError):
+                raw_backend.select_left(2)
+        self.assertEqual(send.call_count, 3)
+        shift_up_events = send.call_args_list[1].args[0]
+        self.assertEqual(
+            [(int(e.ki.wVk), int(e.ki.dwFlags)) for e in shift_up_events],
+            [(VK_SHIFT, KEYEVENTF_KEYUP)],
+        )
+        collapse_events = send.call_args_list[2].args[0]
+        self.assertEqual(
+            [(int(e.ki.wVk), int(e.ki.dwFlags)) for e in collapse_events],
+            [(VK_RIGHT, 0), (VK_RIGHT, KEYEVENTF_KEYUP)],
+        )
 
     def test_backspace_partial_failure_tracks_removed_units(self) -> None:
         class FailingBackend(FakeBackend):
@@ -413,6 +669,7 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(cfg.refiner_enabled)
         self.assertTrue(cfg.voice_commands_enabled)
         self.assertEqual(cfg.newline_mode, "enter")
+        self.assertEqual(cfg.replace_method, "backspace")
         self.assertFalse(cfg.log_text)
         self.assertEqual(
             cfg.model_dir,
@@ -440,6 +697,7 @@ class ConfigTests(unittest.TestCase):
                     "refiner_model_dir": "gigaam",
                     "voice_commands_enabled": False,
                     "newline_mode": "SHIFT_ENTER",
+                    "replace_method": "CLIPBOARD",
                 },
             )
             cfg = load_config(path)
@@ -460,6 +718,7 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(cfg.refiner_enabled)
         self.assertFalse(cfg.voice_commands_enabled)
         self.assertEqual(cfg.newline_mode, "shift_enter")
+        self.assertEqual(cfg.replace_method, "clipboard")
 
     def test_device_name_and_null(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -531,6 +790,7 @@ class ConfigTests(unittest.TestCase):
                 {"tail_padding_sec": 5},
                 {"max_duration_sec": 1},
                 {"newline_mode": "tab"},
+                {"replace_method": "magic"},
                 {"model_dir": "m"},
             ):
                 if payload == {"model_dir": "m"}:
@@ -966,6 +1226,7 @@ class TrayMenuTests(unittest.TestCase):
                 "input_device": 2,
                 "insert_mode": "on_stop",
                 "newline_mode": "enter",
+                "replace_method": "backspace",
                 "show_partials": False,
                 "voice_commands_enabled": True,
                 "log_text": False,
@@ -1009,6 +1270,18 @@ class TrayMenuTests(unittest.TestCase):
         )
         next(item for item in newline_items if item.text == "Shift+Enter")(object())
         self.assertEqual(events[-1], "setting:newline_mode:shift_enter")
+
+        replace = by_prefix("Замена черновика")
+        self.assertEqual(replace.text, "Замена черновика: Backspace")
+        replace_items = list(replace.submenu)
+        self.assertEqual(
+            [item.text for item in replace_items], ["Backspace", "Через буфер обмена"]
+        )
+        self.assertEqual(
+            [item.text for item in replace_items if item.checked], ["Backspace"]
+        )
+        next(item for item in replace_items if item.text == "Через буфер обмена")(object())
+        self.assertEqual(events[-1], "setting:replace_method:clipboard")
 
         mic = by_prefix("Микрофон")
         self.assertEqual(mic.text, "Микрофон: USB Mic")
@@ -1099,6 +1372,7 @@ class TrayMenuTests(unittest.TestCase):
                 "input_device": None,
                 "insert_mode": "clipboard",
                 "newline_mode": "shift_enter",
+                "replace_method": "clipboard",
                 "show_partials": True,
                 "voice_commands_enabled": False,
                 "log_text": True,
@@ -1110,6 +1384,11 @@ class TrayMenuTests(unittest.TestCase):
         self.assertEqual(newline.text, "Перенос строки: Shift+Enter")
         self.assertEqual(
             [item.text for item in newline_items if item.checked], ["Shift+Enter"]
+        )
+        self.assertEqual(replace.text, "Замена черновика: Через буфер обмена")
+        self.assertEqual(
+            [item.text for item in replace_items if item.checked],
+            ["Через буфер обмена"],
         )
         self.assertEqual(
             mic.text, "Микрофон: Авто (системное устройство)"
@@ -1973,6 +2252,9 @@ class AppTests(unittest.TestCase):
             app._dispatch("setting:newline_mode:shift_enter", None, "")
             self.assertEqual(app.config.newline_mode, "shift_enter")
             self.assertEqual(app._injector.newline_mode, "shift_enter")
+            app._dispatch("setting:replace_method:clipboard", None, "")
+            self.assertEqual(app.config.replace_method, "clipboard")
+            self.assertEqual(app._injector.replace_method, "clipboard")
 
             app._dispatch("setting:show_partials:0", None, "")
             self.assertFalse(app.config.show_partials)
@@ -1991,6 +2273,7 @@ class AppTests(unittest.TestCase):
             raw = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(raw["insert_mode"], "clipboard")
             self.assertEqual(raw["newline_mode"], "shift_enter")
+            self.assertEqual(raw["replace_method"], "clipboard")
             self.assertFalse(raw["show_partials"])
             self.assertFalse(raw["voice_commands_enabled"])
             self.assertTrue(raw["log_text"])
@@ -2010,6 +2293,7 @@ class AppTests(unittest.TestCase):
             with self.assertLogs("voice_input", level="WARNING"):
                 app._dispatch("setting:insert_mode:bogus", None, "")
                 app._dispatch("setting:newline_mode:bogus", None, "")
+                app._dispatch("setting:replace_method:bogus", None, "")
                 app._dispatch("setting:show_partials:maybe", None, "")
                 app._dispatch("setting:max_duration_sec:1", None, "")
                 app._dispatch("setting:tail_padding_sec:9", None, "")
@@ -2017,6 +2301,7 @@ class AppTests(unittest.TestCase):
                 app._dispatch("setting:input_device:-1", None, "")
             self.assertEqual(app.config.insert_mode, "clipboard")
             self.assertEqual(app.config.newline_mode, "shift_enter")
+            self.assertEqual(app.config.replace_method, "clipboard")
             self.assertFalse(app.config.show_partials)
             self.assertEqual(app.config.max_duration_sec, 60.0)
             self.assertAlmostEqual(app.config.tail_padding_sec, 1.2)
@@ -2033,11 +2318,13 @@ class AppTests(unittest.TestCase):
             path.write_text(json.dumps({"input_gain": 1.0}), encoding="utf-8")
             app = VoiceInputApp(load_config(path), config_path=path)
             app._tray = mock.Mock()
+            app._injector = TextInjector("live", backend=FakeBackend())
             path.write_text(
                 json.dumps(
                     {
                         "input_gain": 1.0,
                         "insert_mode": "clipboard",
+                        "replace_method": "clipboard",
                         "show_partials": False,
                         "voice_commands_enabled": False,
                         "log_text": True,
@@ -2052,6 +2339,8 @@ class AppTests(unittest.TestCase):
                 status = app._maybe_reload_config(force=True)
             self.assertEqual(status, "applied")
             self.assertEqual(app.config.insert_mode, "clipboard")
+            self.assertEqual(app.config.replace_method, "clipboard")
+            self.assertEqual(app._injector.replace_method, "clipboard")
             self.assertFalse(app.config.show_partials)
             self.assertFalse(app.config.voice_commands_enabled)
             self.assertTrue(app.config.log_text)
@@ -2061,6 +2350,7 @@ class AppTests(unittest.TestCase):
             app._tray.set_settings.assert_called()
             synced = app._tray.set_settings.call_args.args[0]
             self.assertEqual(synced["insert_mode"], "clipboard")
+            self.assertEqual(synced["replace_method"], "clipboard")
             self.assertFalse(synced["show_partials"])
             self.assertTrue(synced["log_text"])
             self.assertEqual(synced["max_duration_sec"], 30.0)
