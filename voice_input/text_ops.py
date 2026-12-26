@@ -52,6 +52,7 @@ def diff_edits(old: str, new: str) -> tuple[int, str]:
 ULONG_PTR = ctypes.c_size_t
 
 INPUT_KEYBOARD = 1
+KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 VK_BACK = 0x08
@@ -191,10 +192,11 @@ def _send_events(events: list[INPUT], chunk_size: int = 64) -> None:
             )
 
 
-def _press_vk(vk: int) -> list[INPUT]:
+def _press_vk(vk: int, *, extended: bool = False) -> list[INPUT]:
+    flags = KEYEVENTF_EXTENDEDKEY if extended else 0
     return [
-        _key_event(vk=vk, scan=0, flags=0),
-        _key_event(vk=vk, scan=0, flags=KEYEVENTF_KEYUP),
+        _key_event(vk=vk, scan=0, flags=flags),
+        _key_event(vk=vk, scan=0, flags=flags | KEYEVENTF_KEYUP),
     ]
 
 
@@ -237,7 +239,9 @@ class SendInputBackend:
             return
         events: list[INPUT] = [_key_event(vk=VK_SHIFT, scan=0, flags=0)]
         for _ in range(count):
-            events.extend(_press_vk(VK_LEFT))
+            # Стрелки — расширенные клавиши: без KEYEVENTF_EXTENDEDKEY многие
+            # приложения (например, Tk/часть Electron-полей) не видят выделение.
+            events.extend(_press_vk(VK_LEFT, extended=True))
         events.append(_key_event(vk=VK_SHIFT, scan=0, flags=KEYEVENTF_KEYUP))
         try:
             _send_events(events)
@@ -254,7 +258,7 @@ class SendInputBackend:
 
     def collapse_selection(self) -> None:
         """Снимает выделение, возвращая курсор к его правому краю."""
-        _send_events(_press_vk(VK_RIGHT))
+        _send_events(_press_vk(VK_RIGHT, extended=True))
 
     def delete_selection(self) -> None:
         """Удаляет выделенное одним Backspace (если выделения нет — один символ)."""
