@@ -5,6 +5,7 @@ from __future__ import annotations
 import bisect
 import ctypes
 import logging
+import threading
 import time
 from ctypes import wintypes
 from typing import Callable
@@ -124,8 +125,11 @@ MODIFIER_RELEASE_TIMEOUT_SEC = 1.0
 FAST_REPLACE_MIN_UNITS = 40
 
 # Сколько ждать, чтобы активное приложение успело прочитать буфер обмена после
-# Ctrl+V, прежде чем вернуть туда прежний текст пользователя.
-PASTE_CLIPBOARD_RESTORE_DELAY_SEC = 0.25
+# Ctrl+V, прежде чем вернуть туда прежний текст пользователя. Возврат идёт в
+# фоновом потоке и только если в буфере всё ещё наш вставленный текст: иначе
+# при длинной вставке старый буфер подставлялся раньше, чем приложение
+# обрабатывало Ctrl+V.
+PASTE_CLIPBOARD_RESTORE_DELAY_SEC = 0.8
 
 
 def pressed_modifier_vks() -> list[int]:
@@ -210,6 +214,53 @@ def _unicode_char_events(text: str) -> list[INPUT]:
     return events
 
 
+def word_select_plan(tail: str) -> tuple[int, int, int]:
+    """Разбивает выделение хвоста на (символы в конце, прыжки по словам, символы в начале).
+
+    Ctrl+Shift+Left безопасно использовать только для подряд идущих
+    буквенно-цифровых слов через обычный пробел: границы таких слов совпадают
+    в любом поле ввода. Пунктуацию, дефисы и хвостовые пробелы выделяем
+    поштучно. В сумме шаги покрывают ровно весь tail.
+    """
+    remaining = tail
+    tail_chars = 0
+    word_jumps = 0
+    head_chars = 0
+    while remaining:
+        # Хвостовую пунктуацию и пробелы снимаем посимвольно, чтобы не потерять
+        # последнее слово перед точкой/запятой.
+        while remaining and not remaining[-1].isalnum():
+            tail_chars += utf16_units(remaining[-1])
+            remaining = remaining[:-1]
+        if not remaining:
+            break
+        parts = remaining.split(" ")
+        last = parts[-1]
+        if not last.isalnum():
+            # Слово с дефисом, подчёркиванием и т.п.: его границы в разных полях
+            # ввода неоднозначны, поэтому выделяем такой токен целиком посимвольно.
+            tail_chars += utf16_units(last)
+            remaining = remaining[: -len(last)]
+            continue
+        pure = 0
+        for part in reversed(parts):
+            if part and part.isalnum():
+                pure += 1
+            else:
+                break
+        if pure < 2:
+            # Одиночное слово прыжком не выделить, не зацепив текст перед черновиком.
+            tail_chars += utf16_units(last)
+            remaining = remaining[: -len(last)]
+            continue
+        selected = parts[-(pure - 1) :]
+        selected_len = sum(len(part) for part in selected) + (len(selected) - 1)
+        head_chars = utf16_units(remaining[: len(remaining) - selected_len])
+        word_jumps = pure - 1
+        break
+    return tail_chars, word_jumps, head_chars
+
+
 class SendInputBackend:
     """Печатает текст в активное поле через синтетические нажатия клавиш."""
 
@@ -217,9 +268,13 @@ class SendInputBackend:
         self,
         newline_mode: str = "enter",
         clipboard_restore_delay: float = PASTE_CLIPBOARD_RESTORE_DELAY_SEC,
+        clipboard_restore_async: bool = True,
     ):
         self.newline_mode = newline_mode
         self.clipboard_restore_delay = clipboard_restore_delay
+        self.clipboard_restore_async = clipboard_restore_async
+        self._clipboard_lock = threading.Lock()
+        self._clipboard_generation = 0
 
     def backspace(self, count: int) -> None:
         if count <= 0:
@@ -233,21 +288,40 @@ class SendInputBackend:
             exc.removed_units = min(count, exc.completed_events // 2)
             raise
 
-    def select_left(self, count: int) -> None:
-        """Выделяет count единиц UTF-16 слева от курсора через Shift+Left."""
+    def select_left(self, count: int, tail: str | None = None) -> None:
+        """Выделяет count единиц UTF-16 слева от курсора через Shift+Left.
+
+        Если передан выделяемый хвост tail, подряд идущие слова выделяются
+        быстрыми прыжками Ctrl+Shift+Left, а пунктуация и края — посимвольно.
+        """
         if count <= 0:
             return
+        if tail is not None and utf16_units(tail) == count:
+            tail_chars, word_jumps, head_chars = word_select_plan(tail)
+        else:
+            tail_chars, word_jumps, head_chars = count, 0, 0
         events: list[INPUT] = [_key_event(vk=VK_SHIFT, scan=0, flags=0)]
-        for _ in range(count):
+        for _ in range(tail_chars):
             # Стрелки — расширенные клавиши: без KEYEVENTF_EXTENDEDKEY многие
             # приложения (например, Tk/часть Electron-полей) не видят выделение.
+            events.extend(_press_vk(VK_LEFT, extended=True))
+        if word_jumps:
+            events.append(_key_event(vk=VK_CONTROL, scan=0, flags=0))
+            for _ in range(word_jumps):
+                events.extend(_press_vk(VK_LEFT, extended=True))
+            events.append(_key_event(vk=VK_CONTROL, scan=0, flags=KEYEVENTF_KEYUP))
+        for _ in range(head_chars):
             events.extend(_press_vk(VK_LEFT, extended=True))
         events.append(_key_event(vk=VK_SHIFT, scan=0, flags=KEYEVENTF_KEYUP))
         try:
             _send_events(events)
         except InjectionError:
+            release = []
+            if word_jumps:
+                release.append(_key_event(vk=VK_CONTROL, scan=0, flags=KEYEVENTF_KEYUP))
+            release.append(_key_event(vk=VK_SHIFT, scan=0, flags=KEYEVENTF_KEYUP))
             try:
-                _send_events([_key_event(vk=VK_SHIFT, scan=0, flags=KEYEVENTF_KEYUP)])
+                _send_events(release)
             except InjectionError:
                 pass
             try:
@@ -290,18 +364,42 @@ class SendInputBackend:
                 pass
             if exc.completed_events >= 2:
                 # Ctrl и V уже нажаты — вставка, скорее всего, произошла; не откатываем её.
-                self._restore_clipboard(previous, text, wait=True)
+                self._schedule_clipboard_restore(previous, text)
                 return
-            self._restore_clipboard(previous, text, wait=False)
+            self._restore_clipboard_now(previous, text)
             raise
-        self._restore_clipboard(previous, text, wait=True)
+        self._schedule_clipboard_restore(previous, text)
 
-    def _restore_clipboard(self, previous: str | None, pasted: str, *, wait: bool) -> None:
+    def _schedule_clipboard_restore(self, previous: str | None, pasted: str) -> None:
         if previous is None or previous == pasted:
             return
-        if wait and self.clipboard_restore_delay > 0:
+        with self._clipboard_lock:
+            self._clipboard_generation += 1
+            generation = self._clipboard_generation
+        if not self.clipboard_restore_async or self.clipboard_restore_delay <= 0:
+            if self.clipboard_restore_delay > 0:
+                time.sleep(self.clipboard_restore_delay)
+            self._restore_clipboard_now(previous, pasted)
+            return
+
+        def restore() -> None:
             time.sleep(self.clipboard_restore_delay)
+            with self._clipboard_lock:
+                if generation != self._clipboard_generation:
+                    return
+                self._restore_clipboard_now(previous, pasted)
+
+        threading.Thread(target=restore, name="clipboard-restore", daemon=True).start()
+
+    def _restore_clipboard_now(self, previous: str | None, pasted: str) -> None:
+        if previous is None or previous == pasted:
+            return
         try:
+            # Возвращаем буфер, только если пользователь/другое приложение
+            # не успели положить туда что-то своё, и только если там всё ещё
+            # наш вставленный текст.
+            if get_clipboard_text() != pasted:
+                return
             set_clipboard_text(previous)
         except OSError:
             log.debug("Не удалось вернуть прежний текст в буфер обмена.")
@@ -552,7 +650,8 @@ class TextInjector:
         backend = self.backend
         selected = False
         if backspaces:
-            backend.select_left(backspaces)
+            old_tail = self.inserted[prefix_len:]
+            backend.select_left(backspaces, old_tail)
             selected = True
         try:
             if suffix:
