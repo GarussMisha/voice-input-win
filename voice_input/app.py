@@ -19,7 +19,6 @@ from .config import (
     INSERT_MODES,
     NEWLINE_MODES,
     REFINER_LANGUAGES,
-    REPLACE_METHODS,
     Config,
     load_config,
     save_config_value,
@@ -32,7 +31,6 @@ from .session import DecodeSession
 from .text_ops import TextInjector
 from .tray import (
     INSERT_MODE_LABELS,
-    REPLACE_METHOD_LABELS,
     Tray,
     format_duration,
     format_gain_percent,
@@ -58,7 +56,6 @@ HOT_RELOAD_FIELDS = (
     "insert_mode",
     "voice_commands_enabled",
     "newline_mode",
-    "replace_method",
     "log_text",
 )
 
@@ -172,7 +169,6 @@ class VoiceInputApp:
             self._injector = TextInjector(
                 cfg.insert_mode,
                 newline_mode=cfg.newline_mode,
-                replace_method=cfg.replace_method,
             )
 
             self._hotkeys = HotkeyListener(cfg.hotkey, self._on_hotkey)
@@ -211,7 +207,6 @@ class VoiceInputApp:
             "show_partials": cfg.show_partials,
             "voice_commands_enabled": cfg.voice_commands_enabled,
             "newline_mode": cfg.newline_mode,
-            "replace_method": cfg.replace_method,
             "log_text": cfg.log_text,
             "max_duration_sec": cfg.max_duration_sec,
             "tail_padding_sec": cfg.tail_padding_sec,
@@ -347,8 +342,6 @@ class VoiceInputApp:
                     self._injector.mode = self.config.insert_mode
                 if "newline_mode" in updates:
                     self._injector.newline_mode = self.config.newline_mode
-                if "replace_method" in updates:
-                    self._injector.replace_method = self.config.replace_method
             self._sync_tray_settings()
             if self._tray is not None and "input_gain" in updates:
                 self._tray.set_input_gain(self.config.input_gain)
@@ -539,22 +532,6 @@ class VoiceInputApp:
             label = "Shift+Enter" if mode == "shift_enter" else "Enter"
             log.info("Режим переноса строки выбран из трея: %s.", mode)
             self._notify(f"Перенос строки: {label}.")
-            return
-
-        if name == "replace_method":
-            method = raw.strip().lower()
-            if method not in REPLACE_METHODS:
-                log.warning("Некорректный способ замены черновика из трея: %r", raw)
-                return
-            self.config = replace(self.config, replace_method=method)
-            if self._injector is not None:
-                self._injector.replace_method = method
-            self._persist_config_value("replace_method", method)
-            self._sync_tray_settings()
-            log.info("Способ замены черновика выбран из трея: %s.", method)
-            self._notify(
-                f"Замена черновика: {REPLACE_METHOD_LABELS[method].lower()}."
-            )
             return
 
         if name in ("show_partials", "voice_commands_enabled", "log_text"):

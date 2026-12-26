@@ -9,13 +9,11 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from helpers import FakeBackend, FastFakeBackend
+from helpers import FakeBackend
 from voice_input.text_ops import (
     KEYEVENTF_KEYUP,
-    VK_CONTROL,
     VK_RETURN,
     VK_SHIFT,
-    VK_V,
     InjectionError,
     SendInputBackend,
     TextInjector,
@@ -160,16 +158,18 @@ class TextInjectorTests(unittest.TestCase):
         injector.newline_mode = "enter"
         self.assertEqual(injector.backend.newline_mode, "enter")
 
-    def test_clipboard_replace_deletes_draft_tail_and_pastes_final(self) -> None:
-        backend = FastFakeBackend()
-        injector = TextInjector("live", backend=backend, replace_method="clipboard")
+    def test_long_final_replacement_types_without_touching_clipboard(self) -> None:
+        backend = FakeBackend()
+        injector = TextInjector("live", backend=backend)
         backend.text = "существующий текст: "
         draft = "черновик zipformer который надо заменить"
         injector.update(draft, final=False)
         backend.calls.clear()
 
         final = "Черновик GigaAM, который надо заменить!"
-        injector.update(final, final=True)
+        with mock.patch("voice_input.text_ops.set_clipboard_text") as set_clip:
+            injector.update(final, final=True)
+        set_clip.assert_not_called()
 
         self.assertEqual(backend.text, "существующий текст: " + final)
         self.assertEqual(injector.inserted, final)
@@ -177,32 +177,13 @@ class TextInjectorTests(unittest.TestCase):
             backend.calls,
             [
                 ("bs", utf16_units(draft)),
-                ("paste", final),
+                ("type", final),
             ],
         )
 
-    def test_clipboard_replace_short_or_intermediate_uses_backspace(self) -> None:
-        backend = FastFakeBackend()
-        injector = TextInjector("live", backend=backend, replace_method="clipboard")
-        injector.update("привет", final=False)
-        backend.calls.clear()
-
-        injector.update("Привет!", final=True)
-        self.assertEqual(backend.text, "Привет!")
-        self.assertEqual([name for name, _ in backend.calls], ["bs", "type"])
-
-        # Промежуточные обновления длинного черновика тоже идут старым путём.
-        backend2 = FastFakeBackend()
-        injector2 = TextInjector("live", backend=backend2, replace_method="clipboard")
-        injector2.update("а" * 50 + " раз", final=False)
-        backend2.calls.clear()
-        injector2.update("б" * 50 + " два", final=False)
-        self.assertEqual([name for name, _ in backend2.calls], ["bs", "type"])
-        self.assertEqual(backend2.text, "б" * 50 + " два")
-
-    def test_clipboard_replace_append_only_pastes_suffix(self) -> None:
-        backend = FastFakeBackend()
-        injector = TextInjector("live", backend=backend, replace_method="clipboard")
+    def test_long_final_append_only_types_suffix(self) -> None:
+        backend = FakeBackend()
+        injector = TextInjector("live", backend=backend)
         existing = "начало: "
         backend.text = existing
         draft = "старый текст"
@@ -213,50 +194,11 @@ class TextInjectorTests(unittest.TestCase):
         injector.update(final, final=True)
         self.assertEqual(backend.text, existing + final)
         self.assertEqual(injector.inserted, final)
-        self.assertEqual(backend.calls, [("type", draft), ("paste", suffix)])
+        self.assertEqual(backend.calls, [("type", draft), ("type", suffix)])
 
-    def test_clipboard_replace_falls_back_to_typing_when_clipboard_unavailable(self) -> None:
-        backend = FastFakeBackend()
-        injector = TextInjector("live", backend=backend, replace_method="clipboard")
-        backend.text = "начало: "
-        draft = "длинный черновик zipformer, который нужно заменить целиком"
-        injector.update(draft, final=False)
-        backend.calls.clear()
-        backend.paste_error = OSError("буфер обмена занят")
-
-        final = "Длинный черновик GigaAM, который нужно заменить целиком!"
-        injector.update(final, final=True)
-
-        self.assertEqual(backend.text, "начало: " + final)
-        self.assertEqual(injector.inserted, final)
-        self.assertEqual(
-            backend.calls,
-            [("bs", utf16_units(draft)), ("type", final)],
-        )
-
-    def test_clipboard_replace_paste_failure_keeps_existing_text(self) -> None:
-        backend = FastFakeBackend()
-        injector = TextInjector("live", backend=backend, replace_method="clipboard")
-        backend.text = "начало: "
-        draft = "длинный черновик zipformer, который нужно заменить целиком"
-        injector.update(draft, final=False)
-        backend.calls.clear()
-        backend.paste_error = InjectionError(5, "SendInput blocked", completed_events=0)
-
-        final = "Длинный черновик GigaAM, который нужно заменить целиком!"
-        with self.assertRaises(InjectionError):
-            injector.update(final, final=True)
-
-        # Черновик уже удалён, финал не вставился; существующий текст цел.
-        self.assertEqual(backend.text, "начало: ")
-        self.assertEqual(injector.inserted, "")
-
-        injector.undo()
-        self.assertEqual(backend.text, "начало: ")
-
-    def test_clipboard_replace_deletion_only_deletes_tail_once(self) -> None:
-        backend = FastFakeBackend()
-        injector = TextInjector("live", backend=backend, replace_method="clipboard")
+    def test_long_final_deletion_only_deletes_tail_once(self) -> None:
+        backend = FakeBackend()
+        injector = TextInjector("live", backend=backend)
         backend.text = "начало: "
         injector.update("x" * 60, final=False)
         backend.calls.clear()
@@ -266,86 +208,6 @@ class TextInjectorTests(unittest.TestCase):
         self.assertEqual(backend.text, "начало: " + final)
         self.assertEqual(injector.inserted, final)
         self.assertEqual(backend.calls, [("bs", 50)])
-
-    def test_send_input_paste_events(self) -> None:
-        raw_backend = SendInputBackend()
-        with mock.patch(
-            "voice_input.text_ops.get_clipboard_text",
-            side_effect=["старое", "новое"],
-        ) as get_clip, \
-             mock.patch("voice_input.text_ops.set_clipboard_text") as set_clip, \
-             mock.patch("voice_input.text_ops._send_events") as send:
-            raw_backend.paste_text("новое")
-        # После успешной вставки буфер остаётся с финалом: приложение может
-        # обработать Ctrl+V с задержкой, и старый буфер ему не подставится.
-        get_clip.assert_called_once()
-        set_clip.assert_called_once_with("новое")
-        events = send.call_args.args[0]
-        self.assertEqual(
-            [(int(e.ki.wVk), int(e.ki.dwFlags)) for e in events],
-            [
-                (VK_CONTROL, 0),
-                (VK_V, 0),
-                (VK_V, KEYEVENTF_KEYUP),
-                (VK_CONTROL, KEYEVENTF_KEYUP),
-            ],
-        )
-
-        # Если прежнего текста в буфере не было, тоже просто оставляем финал.
-        with mock.patch("voice_input.text_ops.get_clipboard_text", return_value=None), \
-             mock.patch("voice_input.text_ops.set_clipboard_text") as set_clip, \
-             mock.patch("voice_input.text_ops._send_events"):
-            raw_backend.paste_text("новое")
-        set_clip.assert_called_once_with("новое")
-
-        # При сбое до нажатия Ctrl+V вставка точно не начнётся — буфер
-        # возвращается сразу, чтобы не оставлять там неиспользованный текст.
-        with mock.patch(
-            "voice_input.text_ops.get_clipboard_text",
-            side_effect=["старое", "новое"],
-        ), \
-             mock.patch("voice_input.text_ops.set_clipboard_text") as set_clip, \
-             mock.patch(
-                 "voice_input.text_ops._send_events",
-                 side_effect=[InjectionError(5, "blocked"), None],
-             ):
-            with self.assertRaises(InjectionError):
-                raw_backend.paste_text("новое")
-        self.assertEqual(set_clip.call_args_list, [mock.call("новое"), mock.call("старое")])
-
-        # Если Ctrl и V уже нажаты, буфер не трогаем: даже отложенная вставка
-        # должна взять финальный текст, а не прежнее содержимое буфера.
-        with mock.patch(
-            "voice_input.text_ops.get_clipboard_text",
-            return_value="старое",
-        ) as get_clip, \
-             mock.patch("voice_input.text_ops.set_clipboard_text") as set_clip, \
-             mock.patch(
-                 "voice_input.text_ops._send_events",
-                 side_effect=[InjectionError(5, "blocked", completed_events=2), None],
-             ):
-            with self.assertRaises(InjectionError):
-                raw_backend.paste_text("новое")
-        get_clip.assert_called_once()
-        set_clip.assert_called_once_with("новое")
-
-    def test_send_input_paste_leaves_final_text_in_clipboard(self) -> None:
-        raw_backend = SendInputBackend()
-        clipboard = {"value": "старое"}
-
-        def fake_get() -> str:
-            return clipboard["value"]
-
-        def fake_set(value: str) -> None:
-            clipboard["value"] = value
-
-        with mock.patch("voice_input.text_ops.get_clipboard_text", side_effect=fake_get), \
-             mock.patch("voice_input.text_ops.set_clipboard_text", side_effect=fake_set), \
-             mock.patch("voice_input.text_ops._send_events"):
-            raw_backend.paste_text("новое")
-            self.assertEqual(clipboard["value"], "новое")
-            raw_backend.paste_text("новое2")
-            self.assertEqual(clipboard["value"], "новое2")
 
     def test_backspace_partial_failure_tracks_removed_units(self) -> None:
         class FailingBackend(FakeBackend):

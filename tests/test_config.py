@@ -33,7 +33,6 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(cfg.refiner_enabled)
         self.assertTrue(cfg.voice_commands_enabled)
         self.assertEqual(cfg.newline_mode, "enter")
-        self.assertEqual(cfg.replace_method, "backspace")
         self.assertFalse(cfg.log_text)
         self.assertEqual(
             cfg.model_dir,
@@ -61,7 +60,6 @@ class ConfigTests(unittest.TestCase):
                     "refiner_model_dir": "gigaam",
                     "voice_commands_enabled": False,
                     "newline_mode": "SHIFT_ENTER",
-                    "replace_method": "CLIPBOARD",
                 },
             )
             cfg = load_config(path)
@@ -82,7 +80,6 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(cfg.refiner_enabled)
         self.assertFalse(cfg.voice_commands_enabled)
         self.assertEqual(cfg.newline_mode, "shift_enter")
-        self.assertEqual(cfg.replace_method, "clipboard")
 
     def test_device_name_and_null(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -154,7 +151,6 @@ class ConfigTests(unittest.TestCase):
                 {"tail_padding_sec": 5},
                 {"max_duration_sec": 1},
                 {"newline_mode": "tab"},
-                {"replace_method": "magic"},
                 {"model_dir": "m"},
             ):
                 if payload == {"model_dir": "m"}:

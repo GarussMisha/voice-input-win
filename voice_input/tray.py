@@ -45,12 +45,6 @@ NEWLINE_MODE_LABELS = {
     "shift_enter": "Shift+Enter",
 }
 
-# Подписи способов замены черновика в меню трея.
-REPLACE_METHOD_LABELS = {
-    "backspace": "Backspace",
-    "clipboard": "Через буфер обмена",
-}
-
 # Готовые варианты «редких» настроек в меню трея.
 DURATION_OPTIONS = (30.0, 60.0, 120.0, 300.0, 600.0)
 TAIL_PADDING_OPTIONS = (0.3, 0.5, 0.8, 1.2)
@@ -143,7 +137,6 @@ class Tray:
         self._input_device: Any = None
         self._insert_mode = "live"
         self._newline_mode = "enter"
-        self._replace_method = "backspace"
         self._show_partials = True
         self._voice_commands_enabled = True
         self._log_text = False
@@ -178,8 +171,6 @@ class Tray:
             self._insert_mode = str(values["insert_mode"])
         if "newline_mode" in values:
             self._newline_mode = str(values["newline_mode"]).strip().lower()
-        if "replace_method" in values:
-            self._replace_method = str(values["replace_method"]).strip().lower()
         if "show_partials" in values:
             self._show_partials = bool(values["show_partials"])
         if "voice_commands_enabled" in values:
@@ -298,18 +289,6 @@ class Tray:
                     checked=lambda item, value=mode: self._newline_mode == value,
                 )
                 for mode, label in NEWLINE_MODE_LABELS.items()
-            ]
-        )
-
-        replace_method_menu = pystray.Menu(
-            *[
-                pystray.MenuItem(
-                    label,
-                    setting_action("replace_method", method),
-                    radio=True,
-                    checked=lambda item, value=method: self._replace_method == value,
-                )
-                for method, label in REPLACE_METHOD_LABELS.items()
             ]
         )
 
@@ -450,13 +429,6 @@ class Tray:
                     f"{NEWLINE_MODE_LABELS.get(self._newline_mode, self._newline_mode)}"
                 ),
                 newline_mode_menu,
-            ),
-            pystray.MenuItem(
-                lambda item: (
-                    f"Замена черновика: "
-                    f"{REPLACE_METHOD_LABELS.get(self._replace_method, self._replace_method)}"
-                ),
-                replace_method_menu,
             ),
             pystray.MenuItem(
                 lambda item: f"Микрофон: {self._input_device_label()}",

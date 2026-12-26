@@ -15,19 +15,3 @@ class FakeBackend:
         if text:
             self.calls.append(("type", text))
             self.text += text
-
-
-class FastFakeBackend(FakeBackend):
-    """Фейковый backend с вставкой через буфер обмена."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.paste_error: BaseException | None = None
-
-    def paste_text(self, text: str) -> None:
-        if self.paste_error is not None:
-            error = self.paste_error
-            self.paste_error = None
-            raise error
-        self.calls.append(("paste", text))
-        self.text += text

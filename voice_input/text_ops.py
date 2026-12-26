@@ -62,7 +62,6 @@ VK_SHIFT = 0x10
 VK_MENU = 0x12
 VK_LWIN = 0x5B
 VK_RWIN = 0x5C
-VK_V = 0x56
 
 
 class KEYBDINPUT(ctypes.Structure):
@@ -116,9 +115,6 @@ _KEY_DOWN_MASK = 0x8000
 # из горячей клавиши), прежде чем синтезировать ввод.
 MODIFIER_RELEASE_TIMEOUT_SEC = 1.0
 
-# Быстрая замена черновика через буфер обмена имеет смысл только для достаточно
-# длинного текста: короткие правки быстрее и безопаснее делать Backspace'ами.
-FAST_REPLACE_MIN_UNITS = 40
 
 def pressed_modifier_vks() -> list[int]:
     """Список физически зажатых модификаторов (Ctrl/Alt/Shift/Win)."""
@@ -219,56 +215,6 @@ class SendInputBackend:
             exc.removed_units = min(count, exc.completed_events // 2)
             raise
 
-    def paste_text(self, text: str) -> None:
-        """Вставляет text через Ctrl+V, подменяя буфер обмена.
-
-        Прежний текст буфера не возвращается после успешной вставки: активное
-        приложение может обработать Ctrl+V с задержкой (особенно после длинного
-        выделения), и возврат старого буфера успел бы подменить нашу вставку.
-        """
-        if not text:
-            return
-        previous = get_clipboard_text()
-        set_clipboard_text(text)
-        events = [
-            _key_event(vk=VK_CONTROL, scan=0, flags=0),
-            _key_event(vk=VK_V, scan=0, flags=0),
-            _key_event(vk=VK_V, scan=0, flags=KEYEVENTF_KEYUP),
-            _key_event(vk=VK_CONTROL, scan=0, flags=KEYEVENTF_KEYUP),
-        ]
-        try:
-            _send_events(events)
-        except InjectionError as exc:
-            try:
-                _send_events(
-                    [
-                        _key_event(vk=VK_V, scan=0, flags=KEYEVENTF_KEYUP),
-                        _key_event(vk=VK_CONTROL, scan=0, flags=KEYEVENTF_KEYUP),
-                    ]
-                )
-            except InjectionError:
-                pass
-            if exc.completed_events < 2:
-                # Ctrl+V ещё не отправлен — вставка точно не начнётся,
-                # поэтому прежний буфер можно вернуть сразу.
-                self._restore_clipboard_now(previous, text)
-            # Если Ctrl и V уже нажаты, оставляем в буфере наш текст: даже при
-            # отложенной обработке приложение вставит финал, а не старый буфер.
-            raise
-
-    def _restore_clipboard_now(self, previous: str | None, pasted: str) -> None:
-        if previous is None or previous == pasted:
-            return
-        try:
-            # Возвращаем буфер, только если пользователь/другое приложение
-            # не успели положить туда что-то своё, и только если там всё ещё
-            # наш вставленный текст.
-            if get_clipboard_text() != pasted:
-                return
-            set_clipboard_text(previous)
-        except OSError:
-            log.debug("Не удалось вернуть прежний текст в буфер обмена.")
-
     def _newline_events(self) -> list[INPUT]:
         if self.newline_mode == "shift_enter":
             return [
@@ -318,33 +264,7 @@ _user32.OpenClipboard.restype = wintypes.BOOL
 _user32.EmptyClipboard.restype = wintypes.BOOL
 _user32.SetClipboardData.argtypes = (wintypes.UINT, ctypes.c_void_p)
 _user32.SetClipboardData.restype = ctypes.c_void_p
-_user32.GetClipboardData.argtypes = (wintypes.UINT,)
-_user32.GetClipboardData.restype = ctypes.c_void_p
 _user32.CloseClipboard.restype = wintypes.BOOL
-
-
-def get_clipboard_text() -> str | None:
-    """Возвращает текст из буфера обмена Windows или None, если текста нет."""
-    for _ in range(15):
-        if _user32.OpenClipboard(None):
-            break
-        time.sleep(0.03)
-    else:
-        return None
-
-    try:
-        handle = _user32.GetClipboardData(CF_UNICODETEXT)
-        if not handle:
-            return None
-        ptr = _kernel32.GlobalLock(handle)
-        if not ptr:
-            return None
-        try:
-            return ctypes.wstring_at(ptr)
-        finally:
-            _kernel32.GlobalUnlock(handle)
-    finally:
-        _user32.CloseClipboard()
 
 
 def set_clipboard_text(text: str) -> None:
@@ -396,7 +316,6 @@ class TextInjector:
         mode: str = "live",
         backend: SendInputBackend | None = None,
         newline_mode: str = "enter",
-        replace_method: str = "backspace",
         modifiers_down: Callable[[], bool] | None = None,
         modifier_vks: Callable[[], list[int]] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
@@ -405,7 +324,6 @@ class TextInjector:
         self.mode = mode
         self.backend = backend or SendInputBackend(newline_mode)
         self._newline_mode = newline_mode
-        self._replace_method = replace_method
         if hasattr(self.backend, "newline_mode"):
             self.backend.newline_mode = newline_mode
         self.inserted = ""
@@ -424,14 +342,6 @@ class TextInjector:
         self._newline_mode = value
         if hasattr(self.backend, "newline_mode"):
             self.backend.newline_mode = value
-
-    @property
-    def replace_method(self) -> str:
-        return self._replace_method
-
-    @replace_method.setter
-    def replace_method(self, value: str) -> None:
-        self._replace_method = value
 
     def reset(self) -> None:
         self.inserted = ""
@@ -471,9 +381,6 @@ class TextInjector:
         old = self.inserted
         backspaces, suffix = diff_edits(old, text)
         prefix_len = len(text) - len(suffix)
-        if self._can_fast_replace(final, backspaces, suffix):
-            self._fast_replace(text, backspaces, suffix, prefix_len)
-            return
         if backspaces:
             try:
                 self.backend.backspace(backspaces)
@@ -494,55 +401,6 @@ class TextInjector:
                     typed = max(0, min(int(typed), len(suffix)))
                     self.inserted += suffix[:typed]
                 raise
-        self.inserted = text
-
-    def _can_fast_replace(self, final: bool, backspaces: int, suffix: str) -> bool:
-        if not final or self._replace_method != "clipboard":
-            return False
-        if backspaces + utf16_units(suffix) < FAST_REPLACE_MIN_UNITS:
-            return False
-        backend = self.backend
-        if suffix and not hasattr(backend, "paste_text"):
-            return False
-        return True
-
-    def _fast_replace(self, text: str, backspaces: int, suffix: str, prefix_len: int) -> None:
-        """Удаляет хвост черновика Backspace'ами и вставляет финал через Ctrl+V.
-
-        Выделение Shift+Left здесь не используется: в части приложений
-        синтетическое выделение не срабатывает, и финал дописывался бы поверх
-        старого черновика. Backspace уже доказал работоспособность на частичных
-        обновлениях, поэтому удаляем хвост им, а буфер обмена используем только
-        для быстрой вставки финала.
-        """
-        backend = self.backend
-        old = self.inserted
-        if backspaces:
-            try:
-                backend.backspace(backspaces)
-            except Exception as exc:
-                removed = getattr(exc, "removed_units", 0)
-                if removed:
-                    self.inserted = _drop_utf16_tail(old, min(int(removed), backspaces))
-                raise
-            # Хвост черновика уже удалён — фиксируем фактическое состояние,
-            # даже если вставка финала потом упадёт.
-            self.inserted = text[:prefix_len]
-        if suffix:
-            try:
-                backend.paste_text(suffix)
-            except InjectionError:
-                raise
-            except OSError:
-                # Буфер обмена недоступен: печатаем финал посимвольно.
-                try:
-                    backend.type_text(suffix)
-                except Exception as exc:
-                    typed = getattr(exc, "typed_chars", 0)
-                    if typed:
-                        typed = max(0, min(int(typed), len(suffix)))
-                        self.inserted = text[:prefix_len + typed]
-                    raise
         self.inserted = text
 
     def undo(self) -> None:

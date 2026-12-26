@@ -217,9 +217,6 @@ class AppTests(unittest.TestCase):
             app._dispatch("setting:newline_mode:shift_enter", None, "")
             self.assertEqual(app.config.newline_mode, "shift_enter")
             self.assertEqual(app._injector.newline_mode, "shift_enter")
-            app._dispatch("setting:replace_method:clipboard", None, "")
-            self.assertEqual(app.config.replace_method, "clipboard")
-            self.assertEqual(app._injector.replace_method, "clipboard")
 
             app._dispatch("setting:show_partials:0", None, "")
             self.assertFalse(app.config.show_partials)
@@ -238,7 +235,7 @@ class AppTests(unittest.TestCase):
             raw = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(raw["insert_mode"], "clipboard")
             self.assertEqual(raw["newline_mode"], "shift_enter")
-            self.assertEqual(raw["replace_method"], "clipboard")
+            self.assertNotIn("replace_method", raw)
             self.assertFalse(raw["show_partials"])
             self.assertFalse(raw["voice_commands_enabled"])
             self.assertTrue(raw["log_text"])
@@ -258,7 +255,6 @@ class AppTests(unittest.TestCase):
             with self.assertLogs("voice_input", level="WARNING"):
                 app._dispatch("setting:insert_mode:bogus", None, "")
                 app._dispatch("setting:newline_mode:bogus", None, "")
-                app._dispatch("setting:replace_method:bogus", None, "")
                 app._dispatch("setting:show_partials:maybe", None, "")
                 app._dispatch("setting:max_duration_sec:1", None, "")
                 app._dispatch("setting:tail_padding_sec:9", None, "")
@@ -266,7 +262,6 @@ class AppTests(unittest.TestCase):
                 app._dispatch("setting:input_device:-1", None, "")
             self.assertEqual(app.config.insert_mode, "clipboard")
             self.assertEqual(app.config.newline_mode, "shift_enter")
-            self.assertEqual(app.config.replace_method, "clipboard")
             self.assertFalse(app.config.show_partials)
             self.assertEqual(app.config.max_duration_sec, 60.0)
             self.assertAlmostEqual(app.config.tail_padding_sec, 1.2)
@@ -289,7 +284,6 @@ class AppTests(unittest.TestCase):
                     {
                         "input_gain": 1.0,
                         "insert_mode": "clipboard",
-                        "replace_method": "clipboard",
                         "show_partials": False,
                         "voice_commands_enabled": False,
                         "log_text": True,
@@ -304,8 +298,6 @@ class AppTests(unittest.TestCase):
                 status = app._maybe_reload_config(force=True)
             self.assertEqual(status, "applied")
             self.assertEqual(app.config.insert_mode, "clipboard")
-            self.assertEqual(app.config.replace_method, "clipboard")
-            self.assertEqual(app._injector.replace_method, "clipboard")
             self.assertFalse(app.config.show_partials)
             self.assertFalse(app.config.voice_commands_enabled)
             self.assertTrue(app.config.log_text)
@@ -315,7 +307,6 @@ class AppTests(unittest.TestCase):
             app._tray.set_settings.assert_called()
             synced = app._tray.set_settings.call_args.args[0]
             self.assertEqual(synced["insert_mode"], "clipboard")
-            self.assertEqual(synced["replace_method"], "clipboard")
             self.assertFalse(synced["show_partials"])
             self.assertTrue(synced["log_text"])
             self.assertEqual(synced["max_duration_sec"], 30.0)

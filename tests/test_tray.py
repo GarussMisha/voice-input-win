@@ -73,7 +73,6 @@ class TrayMenuTests(unittest.TestCase):
                 "input_device": 2,
                 "insert_mode": "on_stop",
                 "newline_mode": "enter",
-                "replace_method": "backspace",
                 "show_partials": False,
                 "voice_commands_enabled": True,
                 "log_text": False,
@@ -118,17 +117,9 @@ class TrayMenuTests(unittest.TestCase):
         next(item for item in newline_items if item.text == "Shift+Enter")(object())
         self.assertEqual(events[-1], "setting:newline_mode:shift_enter")
 
-        replace = by_prefix("Замена черновика")
-        self.assertEqual(replace.text, "Замена черновика: Backspace")
-        replace_items = list(replace.submenu)
-        self.assertEqual(
-            [item.text for item in replace_items], ["Backspace", "Через буфер обмена"]
+        self.assertFalse(
+            any(str(item.text).startswith("Замена черновика") for item in items)
         )
-        self.assertEqual(
-            [item.text for item in replace_items if item.checked], ["Backspace"]
-        )
-        next(item for item in replace_items if item.text == "Через буфер обмена")(object())
-        self.assertEqual(events[-1], "setting:replace_method:clipboard")
 
         mic = by_prefix("Микрофон")
         self.assertEqual(mic.text, "Микрофон: USB Mic")
@@ -219,7 +210,6 @@ class TrayMenuTests(unittest.TestCase):
                 "input_device": None,
                 "insert_mode": "clipboard",
                 "newline_mode": "shift_enter",
-                "replace_method": "clipboard",
                 "show_partials": True,
                 "voice_commands_enabled": False,
                 "log_text": True,
@@ -231,11 +221,6 @@ class TrayMenuTests(unittest.TestCase):
         self.assertEqual(newline.text, "Перенос строки: Shift+Enter")
         self.assertEqual(
             [item.text for item in newline_items if item.checked], ["Shift+Enter"]
-        )
-        self.assertEqual(replace.text, "Замена черновика: Через буфер обмена")
-        self.assertEqual(
-            [item.text for item in replace_items if item.checked],
-            ["Через буфер обмена"],
         )
         self.assertEqual(
             mic.text, "Микрофон: Авто (системное устройство)"
