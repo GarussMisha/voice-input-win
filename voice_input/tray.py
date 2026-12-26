@@ -39,6 +39,12 @@ INSERT_MODE_LABELS = {
     "clipboard": "В буфер обмена",
 }
 
+# Подписи вариантов переноса строки в меню трея.
+NEWLINE_MODE_LABELS = {
+    "enter": "Enter",
+    "shift_enter": "Shift+Enter",
+}
+
 # Готовые варианты «редких» настроек в меню трея.
 DURATION_OPTIONS = (30.0, 60.0, 120.0, 300.0, 600.0)
 TAIL_PADDING_OPTIONS = (0.3, 0.5, 0.8, 1.2)
@@ -130,6 +136,7 @@ class Tray:
         self._input_gain = float(input_gain)
         self._input_device: Any = None
         self._insert_mode = "live"
+        self._newline_mode = "enter"
         self._show_partials = True
         self._voice_commands_enabled = True
         self._log_text = False
@@ -162,6 +169,8 @@ class Tray:
             self._input_device = values["input_device"]
         if "insert_mode" in values:
             self._insert_mode = str(values["insert_mode"])
+        if "newline_mode" in values:
+            self._newline_mode = str(values["newline_mode"]).strip().lower()
         if "show_partials" in values:
             self._show_partials = bool(values["show_partials"])
         if "voice_commands_enabled" in values:
@@ -268,6 +277,18 @@ class Tray:
                     checked=lambda item, value=mode: self._insert_mode == value,
                 )
                 for mode, label in INSERT_MODE_LABELS.items()
+            ]
+        )
+
+        newline_mode_menu = pystray.Menu(
+            *[
+                pystray.MenuItem(
+                    label,
+                    setting_action("newline_mode", mode),
+                    radio=True,
+                    checked=lambda item, value=mode: self._newline_mode == value,
+                )
+                for mode, label in NEWLINE_MODE_LABELS.items()
             ]
         )
 
@@ -401,6 +422,13 @@ class Tray:
                     f"{INSERT_MODE_LABELS.get(self._insert_mode, self._insert_mode)}"
                 ),
                 insert_mode_menu,
+            ),
+            pystray.MenuItem(
+                lambda item: (
+                    f"Перенос строки: "
+                    f"{NEWLINE_MODE_LABELS.get(self._newline_mode, self._newline_mode)}"
+                ),
+                newline_mode_menu,
             ),
             pystray.MenuItem(
                 lambda item: f"Микрофон: {self._input_device_label()}",

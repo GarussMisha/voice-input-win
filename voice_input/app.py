@@ -17,6 +17,7 @@ from .config import (
     BASE_DIR,
     DEFAULT_CONFIG_PATH,
     INSERT_MODES,
+    NEWLINE_MODES,
     REFINER_LANGUAGES,
     Config,
     load_config,
@@ -54,6 +55,7 @@ HOT_RELOAD_FIELDS = (
     "show_partials",
     "insert_mode",
     "voice_commands_enabled",
+    "newline_mode",
     "log_text",
 )
 
@@ -164,7 +166,7 @@ class VoiceInputApp:
             except Exception as exc:  # noqa: BLE001
                 log.warning("Не удалось получить список устройств ввода: %s", exc)
 
-            self._injector = TextInjector(cfg.insert_mode)
+            self._injector = TextInjector(cfg.insert_mode, newline_mode=cfg.newline_mode)
 
             self._hotkeys = HotkeyListener(cfg.hotkey, self._on_hotkey)
             self._hotkeys.start()
@@ -201,6 +203,7 @@ class VoiceInputApp:
             "insert_mode": cfg.insert_mode,
             "show_partials": cfg.show_partials,
             "voice_commands_enabled": cfg.voice_commands_enabled,
+            "newline_mode": cfg.newline_mode,
             "log_text": cfg.log_text,
             "max_duration_sec": cfg.max_duration_sec,
             "tail_padding_sec": cfg.tail_padding_sec,
@@ -331,8 +334,11 @@ class VoiceInputApp:
 
         if changes:
             self.config = replace(old, **updates)
-            if self._injector is not None and "insert_mode" in updates:
-                self._injector.mode = self.config.insert_mode
+            if self._injector is not None:
+                if "insert_mode" in updates:
+                    self._injector.mode = self.config.insert_mode
+                if "newline_mode" in updates:
+                    self._injector.newline_mode = self.config.newline_mode
             self._sync_tray_settings()
             if self._tray is not None and "input_gain" in updates:
                 self._tray.set_input_gain(self.config.input_gain)
@@ -508,6 +514,21 @@ class VoiceInputApp:
             self._sync_tray_settings()
             log.info("Режим вставки выбран из трея: %s.", mode)
             self._notify(f"Режим вставки: {INSERT_MODE_LABELS[mode].lower()}.")
+            return
+
+        if name == "newline_mode":
+            mode = raw.strip().lower()
+            if mode not in NEWLINE_MODES:
+                log.warning("Некорректный режим переноса строки из трея: %r", raw)
+                return
+            self.config = replace(self.config, newline_mode=mode)
+            if self._injector is not None:
+                self._injector.newline_mode = mode
+            self._persist_config_value("newline_mode", mode)
+            self._sync_tray_settings()
+            label = "Shift+Enter" if mode == "shift_enter" else "Enter"
+            log.info("Режим переноса строки выбран из трея: %s.", mode)
+            self._notify(f"Перенос строки: {label}.")
             return
 
         if name in ("show_partials", "voice_commands_enabled", "log_text"):

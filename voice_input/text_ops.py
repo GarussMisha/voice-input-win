@@ -200,6 +200,9 @@ def _unicode_char_events(text: str) -> list[INPUT]:
 class SendInputBackend:
     """Печатает текст в активное поле через синтетические нажатия клавиш."""
 
+    def __init__(self, newline_mode: str = "enter"):
+        self.newline_mode = newline_mode
+
     def backspace(self, count: int) -> None:
         if count <= 0:
             return
@@ -212,6 +215,16 @@ class SendInputBackend:
             exc.removed_units = min(count, exc.completed_events // 2)
             raise
 
+    def _newline_events(self) -> list[INPUT]:
+        if self.newline_mode == "shift_enter":
+            return [
+                _key_event(vk=VK_SHIFT, scan=0, flags=0),
+                _key_event(vk=VK_RETURN, scan=0, flags=0),
+                _key_event(vk=VK_RETURN, scan=0, flags=KEYEVENTF_KEYUP),
+                _key_event(vk=VK_SHIFT, scan=0, flags=KEYEVENTF_KEYUP),
+            ]
+        return _press_vk(VK_RETURN)
+
     def type_text(self, text: str) -> None:
         if not text:
             return
@@ -220,7 +233,7 @@ class SendInputBackend:
         boundaries: list[int] = []
         for ch in text:
             if ch == "\n":
-                events.extend(_press_vk(VK_RETURN))
+                events.extend(self._newline_events())
             elif ch == "\t":
                 events.extend(_press_vk(VK_TAB))
             else:
@@ -302,19 +315,33 @@ class TextInjector:
         self,
         mode: str = "live",
         backend: SendInputBackend | None = None,
+        newline_mode: str = "enter",
         modifiers_down: Callable[[], bool] | None = None,
         modifier_vks: Callable[[], list[int]] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         monotonic_fn: Callable[[], float] | None = None,
     ):
         self.mode = mode
-        self.backend = backend or SendInputBackend()
+        self.backend = backend or SendInputBackend(newline_mode)
+        self._newline_mode = newline_mode
+        if hasattr(self.backend, "newline_mode"):
+            self.backend.newline_mode = newline_mode
         self.inserted = ""
         self._modifiers_down = modifiers_down or modifiers_pressed
         self._modifier_vks = modifier_vks or pressed_modifier_vks
         self._sleep = sleep_fn or time.sleep
         self._monotonic = monotonic_fn or time.monotonic
         self._release_supported = modifiers_down is None
+
+    @property
+    def newline_mode(self) -> str:
+        return self._newline_mode
+
+    @newline_mode.setter
+    def newline_mode(self, value: str) -> None:
+        self._newline_mode = value
+        if hasattr(self.backend, "newline_mode"):
+            self.backend.newline_mode = value
 
     def reset(self) -> None:
         self.inserted = ""

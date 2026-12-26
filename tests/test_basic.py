@@ -39,6 +39,7 @@ from voice_input.hotkeys import (
 from voice_input.text_ops import (
     KEYEVENTF_KEYUP,
     VK_RETURN,
+    VK_SHIFT,
     SendInputBackend,
     TextInjector,
     diff_edits,
@@ -174,6 +175,29 @@ class TextInjectorTests(unittest.TestCase):
         ]
         self.assertEqual(len(returns), 2)
         self.assertEqual(len(events), 10)
+
+    def test_shift_enter_newline_mode(self) -> None:
+        raw_backend = SendInputBackend(newline_mode="shift_enter")
+        with mock.patch("voice_input.text_ops._send_events") as send:
+            raw_backend.type_text("a\nb")
+        events = send.call_args.args[0]
+        self.assertEqual(len(events), 8)
+        # Shift вниз, Enter вниз/вверх, Shift вверх.
+        self.assertEqual((int(events[2].ki.wVk), int(events[2].ki.dwFlags)), (VK_SHIFT, 0))
+        self.assertEqual((int(events[3].ki.wVk), int(events[3].ki.dwFlags)), (VK_RETURN, 0))
+        self.assertEqual(
+            (int(events[4].ki.wVk), int(events[4].ki.dwFlags)),
+            (VK_RETURN, KEYEVENTF_KEYUP),
+        )
+        self.assertEqual(
+            (int(events[5].ki.wVk), int(events[5].ki.dwFlags)),
+            (VK_SHIFT, KEYEVENTF_KEYUP),
+        )
+
+        injector = TextInjector("live", newline_mode="shift_enter")
+        self.assertEqual(injector.backend.newline_mode, "shift_enter")
+        injector.newline_mode = "enter"
+        self.assertEqual(injector.backend.newline_mode, "enter")
 
     def test_backspace_partial_failure_tracks_removed_units(self) -> None:
         class FailingBackend(FakeBackend):
@@ -388,6 +412,7 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(cfg.input_device_configured)
         self.assertTrue(cfg.refiner_enabled)
         self.assertTrue(cfg.voice_commands_enabled)
+        self.assertEqual(cfg.newline_mode, "enter")
         self.assertFalse(cfg.log_text)
         self.assertEqual(
             cfg.model_dir,
@@ -414,6 +439,7 @@ class ConfigTests(unittest.TestCase):
                     "refiner_enabled": False,
                     "refiner_model_dir": "gigaam",
                     "voice_commands_enabled": False,
+                    "newline_mode": "SHIFT_ENTER",
                 },
             )
             cfg = load_config(path)
@@ -433,6 +459,7 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(cfg.show_partials)
         self.assertFalse(cfg.refiner_enabled)
         self.assertFalse(cfg.voice_commands_enabled)
+        self.assertEqual(cfg.newline_mode, "shift_enter")
 
     def test_device_name_and_null(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -503,6 +530,7 @@ class ConfigTests(unittest.TestCase):
                 {"input_gain": 10.5},
                 {"tail_padding_sec": 5},
                 {"max_duration_sec": 1},
+                {"newline_mode": "tab"},
                 {"model_dir": "m"},
             ):
                 if payload == {"model_dir": "m"}:
@@ -937,6 +965,7 @@ class TrayMenuTests(unittest.TestCase):
             settings={
                 "input_device": 2,
                 "insert_mode": "on_stop",
+                "newline_mode": "enter",
                 "show_partials": False,
                 "voice_commands_enabled": True,
                 "log_text": False,
@@ -970,6 +999,16 @@ class TrayMenuTests(unittest.TestCase):
             item for item in insert_items if item.text.startswith("По мере речи")
         )(object())
         self.assertEqual(events[-1], "setting:insert_mode:live")
+
+        newline = by_prefix("Перенос строки")
+        self.assertEqual(newline.text, "Перенос строки: Enter")
+        newline_items = list(newline.submenu)
+        self.assertEqual([item.text for item in newline_items], ["Enter", "Shift+Enter"])
+        self.assertEqual(
+            [item.text for item in newline_items if item.checked], ["Enter"]
+        )
+        next(item for item in newline_items if item.text == "Shift+Enter")(object())
+        self.assertEqual(events[-1], "setting:newline_mode:shift_enter")
 
         mic = by_prefix("Микрофон")
         self.assertEqual(mic.text, "Микрофон: USB Mic")
@@ -1059,6 +1098,7 @@ class TrayMenuTests(unittest.TestCase):
             {
                 "input_device": None,
                 "insert_mode": "clipboard",
+                "newline_mode": "shift_enter",
                 "show_partials": True,
                 "voice_commands_enabled": False,
                 "log_text": True,
@@ -1067,6 +1107,10 @@ class TrayMenuTests(unittest.TestCase):
             }
         )
         self.assertEqual(insert.text, "Режим вставки: В буфер обмена")
+        self.assertEqual(newline.text, "Перенос строки: Shift+Enter")
+        self.assertEqual(
+            [item.text for item in newline_items if item.checked], ["Shift+Enter"]
+        )
         self.assertEqual(
             mic.text, "Микрофон: Авто (системное устройство)"
         )
@@ -1926,6 +1970,9 @@ class AppTests(unittest.TestCase):
             app._dispatch("setting:insert_mode:clipboard", None, "")
             self.assertEqual(app.config.insert_mode, "clipboard")
             self.assertEqual(app._injector.mode, "clipboard")
+            app._dispatch("setting:newline_mode:shift_enter", None, "")
+            self.assertEqual(app.config.newline_mode, "shift_enter")
+            self.assertEqual(app._injector.newline_mode, "shift_enter")
 
             app._dispatch("setting:show_partials:0", None, "")
             self.assertFalse(app.config.show_partials)
@@ -1943,6 +1990,7 @@ class AppTests(unittest.TestCase):
 
             raw = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(raw["insert_mode"], "clipboard")
+            self.assertEqual(raw["newline_mode"], "shift_enter")
             self.assertFalse(raw["show_partials"])
             self.assertFalse(raw["voice_commands_enabled"])
             self.assertTrue(raw["log_text"])
@@ -1961,12 +2009,14 @@ class AppTests(unittest.TestCase):
             # Некорректные значения игнорируются и не меняют настройки.
             with self.assertLogs("voice_input", level="WARNING"):
                 app._dispatch("setting:insert_mode:bogus", None, "")
+                app._dispatch("setting:newline_mode:bogus", None, "")
                 app._dispatch("setting:show_partials:maybe", None, "")
                 app._dispatch("setting:max_duration_sec:1", None, "")
                 app._dispatch("setting:tail_padding_sec:9", None, "")
                 app._dispatch("setting:capture_samplerate:48000", None, "")
                 app._dispatch("setting:input_device:-1", None, "")
             self.assertEqual(app.config.insert_mode, "clipboard")
+            self.assertEqual(app.config.newline_mode, "shift_enter")
             self.assertFalse(app.config.show_partials)
             self.assertEqual(app.config.max_duration_sec, 60.0)
             self.assertAlmostEqual(app.config.tail_padding_sec, 1.2)

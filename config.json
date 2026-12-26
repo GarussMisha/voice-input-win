@@ -13,5 +13,6 @@
   "refiner_enabled": true,
   "refiner_model_dir": "models/gigaam-v4-e2e-rnnt-int8",
   "voice_commands_enabled": true,
+  "newline_mode": "shift_enter",
   "log_text": false
 }

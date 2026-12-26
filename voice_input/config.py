@@ -26,12 +26,14 @@ DEFAULTS: dict[str, Any] = {
     "refiner_enabled": True,
     "refiner_model_dir": "models/gigaam-v4-e2e-rnnt-int8",
     "voice_commands_enabled": True,
+    "newline_mode": "enter",
     "log_text": False,
 }
 
 REFINER_LANGUAGES = ("ru", "en")
 
 INSERT_MODES = ("live", "on_stop", "clipboard")
+NEWLINE_MODES = ("enter", "shift_enter")
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,7 @@ class Config:
     refiner_enabled: bool = True
     refiner_model_dir: Path = BASE_DIR / "models" / "gigaam-v4-e2e-rnnt-int8"
     voice_commands_enabled: bool = True
+    newline_mode: str = "enter"
     log_text: bool = False
 
 
@@ -160,6 +163,11 @@ def load_config(path: Path | str | None = None) -> Config:
     insert_mode = str(data["insert_mode"]).strip().lower()
     if insert_mode not in INSERT_MODES:
         raise ValueError(f"insert_mode={insert_mode!r}; допустимо: {', '.join(INSERT_MODES)}")
+    newline_mode = str(data["newline_mode"]).strip().lower()
+    if newline_mode not in NEWLINE_MODES:
+        raise ValueError(
+            f"newline_mode={newline_mode!r}; допустимо: {', '.join(NEWLINE_MODES)}"
+        )
 
     hotkey = str(data["hotkey"]).strip()
     language = str(data["language"]).strip() or "auto"
@@ -200,6 +208,7 @@ def load_config(path: Path | str | None = None) -> Config:
         refiner_enabled=_as_bool(data["refiner_enabled"], "refiner_enabled"),
         refiner_model_dir=refiner_model_dir,
         voice_commands_enabled=_as_bool(data["voice_commands_enabled"], "voice_commands_enabled"),
+        newline_mode=newline_mode,
         log_text=_as_bool(data["log_text"], "log_text"),
     )
 
