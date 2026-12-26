@@ -20,9 +20,8 @@ from voice_input.config import BASE_DIR, DEFAULT_CONFIG_PATH, load_config, save_
 
 log = logging.getLogger("voice_input")
 
-# Имя мьютекса намеренно оставлено прежним: так уже запущенный старый экземпляр
-# не позволит запустить второй во время обновления.
-MUTEX_NAME = "Local\\VoiceInputNemotron3_5"
+# Имя мьютекса для защиты от запуска второго экземпляра приложения.
+MUTEX_NAME = "Local\\VoiceInput"
 ERROR_ALREADY_EXISTS = 183
 
 LOG_FILENAME = "voice_input.log"
