@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import bisect
 import ctypes
+import logging
 import time
 from ctypes import wintypes
+from typing import Callable
+
+log = logging.getLogger("voice_input")
 
 
 def _normalize_newlines(text: str) -> str:
@@ -96,6 +100,50 @@ class INPUT(ctypes.Structure):
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int)
 _user32.SendInput.restype = wintypes.UINT
+_user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+_user32.GetAsyncKeyState.restype = ctypes.c_short
+
+VK_SHIFT = 0x10
+VK_CONTROL = 0x11
+VK_MENU = 0x12
+VK_LWIN = 0x5B
+VK_RWIN = 0x5C
+_MODIFIER_VKS = (VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN)
+_KEY_DOWN_MASK = 0x8000
+
+# Сколько ждать, пока пользователь отпустит модификаторы (например, Ctrl+Alt
+# из горячей клавиши), прежде чем синтезировать ввод.
+MODIFIER_RELEASE_TIMEOUT_SEC = 1.0
+
+
+def pressed_modifier_vks() -> list[int]:
+    """Список физически зажатых модификаторов (Ctrl/Alt/Shift/Win)."""
+    return [
+        vk
+        for vk in _MODIFIER_VKS
+        if _user32.GetAsyncKeyState(vk) & _KEY_DOWN_MASK
+    ]
+
+
+def modifiers_pressed() -> bool:
+    return bool(pressed_modifier_vks())
+
+
+def release_pressed_modifiers(vks: list[int]) -> None:
+    """Синтезирует отпускание зажатых модификаторов перед вставкой текста.
+
+    Иначе Backspace при зажатом Ctrl превращается в Ctrl+Backspace (удаление
+    предыдущего слова), и замена черновика может «съесть» уже существующий
+    текст поля.
+    """
+    events: list[INPUT] = []
+    for vk in vks:
+        events.append(_key_event(vk=vk, scan=0, flags=KEYEVENTF_KEYUP))
+    if events:
+        try:
+            _send_events(events)
+        except InjectionError:
+            log.debug("Не удалось отпустить модификаторы перед вставкой текста.")
 
 
 def _key_event(vk: int = 0, scan: int = 0, flags: int = 0) -> INPUT:
@@ -250,13 +298,42 @@ class TextInjector:
       clipboard — финальный текст только копируется в буфер обмена.
     """
 
-    def __init__(self, mode: str = "live", backend: SendInputBackend | None = None):
+    def __init__(
+        self,
+        mode: str = "live",
+        backend: SendInputBackend | None = None,
+        modifiers_down: Callable[[], bool] | None = None,
+        modifier_vks: Callable[[], list[int]] | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
+        monotonic_fn: Callable[[], float] | None = None,
+    ):
         self.mode = mode
         self.backend = backend or SendInputBackend()
         self.inserted = ""
+        self._modifiers_down = modifiers_down or modifiers_pressed
+        self._modifier_vks = modifier_vks or pressed_modifier_vks
+        self._sleep = sleep_fn or time.sleep
+        self._monotonic = monotonic_fn or time.monotonic
+        self._release_supported = modifiers_down is None
 
     def reset(self) -> None:
         self.inserted = ""
+
+    def _wait_modifiers_released(self, timeout: float) -> None:
+        """Ждёт отпускания Ctrl/Alt/Shift/Win, чтобы не слать им Backspace/символы."""
+        if not self._modifiers_down():
+            return
+        deadline = self._monotonic() + timeout
+        while self._modifiers_down():
+            if self._monotonic() >= deadline:
+                if self._release_supported:
+                    release_pressed_modifiers(self._modifier_vks())
+                else:
+                    log.warning(
+                        "Модификаторы всё ещё зажаты — вставка текста может сработать как сочетание клавиш."
+                    )
+                return
+            self._sleep(0.01)
 
     def update(self, text: str, final: bool = False) -> None:
         if self.mode == "clipboard":
@@ -268,6 +345,12 @@ class TextInjector:
         text = _normalize_newlines(text)
         if text == self.inserted:
             return
+        if not final and self._modifiers_down():
+            # Частичную гипотезу можно пропустить: следующая или финал её заменят.
+            # Пока зажаты модификаторы, Backspace/символы ушли бы как Ctrl+Backspace и т.п.
+            return
+        if final:
+            self._wait_modifiers_released(MODIFIER_RELEASE_TIMEOUT_SEC)
         old = self.inserted
         backspaces, suffix = diff_edits(old, text)
         prefix_len = len(text) - len(suffix)
@@ -297,6 +380,7 @@ class TextInjector:
         """Удаляет из поля всё, что успели вставить в текущей сессии."""
         if not self.inserted:
             return
+        self._wait_modifiers_released(MODIFIER_RELEASE_TIMEOUT_SEC)
         count = utf16_units(self.inserted)
         self.backend.backspace(count)
         self.inserted = ""

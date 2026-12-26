@@ -234,6 +234,73 @@ class TextInjectorTests(unittest.TestCase):
         injector.undo()
         self.assertEqual(backend.text, "")
 
+    def test_existing_field_text_is_preserved_on_replacement(self) -> None:
+        backend = FakeBackend()
+        backend.text = "Уже существующий текст "
+        injector = TextInjector("live", backend=backend)
+        injector.update("привет", final=False)
+        injector.update("привет мир", final=False)
+        backend.calls.clear()
+        injector.update("Привет, мир.", final=True)
+        # Удаляется ровно черновик диктовки (10 символов), не трогая текст до него.
+        self.assertEqual(backend.calls[0], ("bs", utf16_units("привет мир")))
+        self.assertEqual(backend.text, "Уже существующий текст Привет, мир.")
+
+    def test_partials_skipped_while_modifiers_pressed(self) -> None:
+        backend = FakeBackend()
+        held = [True]
+        injector = TextInjector(
+            "live", backend=backend, modifiers_down=lambda: held[0]
+        )
+        injector.update("черновик", final=False)
+        self.assertEqual(backend.calls, [])
+        self.assertEqual(injector.inserted, "")
+        held[0] = False
+        injector.update("черновик", final=False)
+        self.assertEqual(backend.text, "черновик")
+
+    def test_final_waits_for_modifier_release(self) -> None:
+        backend = FakeBackend()
+        held = [True]
+        now = [0.0]
+
+        def sleep(dt: float) -> None:
+            now[0] += dt
+            if now[0] >= 0.05:
+                held[0] = False
+
+        injector = TextInjector(
+            "live",
+            backend=backend,
+            modifiers_down=lambda: held[0],
+            sleep_fn=sleep,
+            monotonic_fn=lambda: now[0],
+        )
+        injector.update("черновик", final=False)
+        injector.update("Привет, мир.", final=True)
+        self.assertTrue(held[0] is False)
+        self.assertEqual(backend.text, "Привет, мир.")
+        self.assertGreaterEqual(now[0], 0.05)
+
+    def test_stuck_modifiers_released_before_injection(self) -> None:
+        backend = FakeBackend()
+        with mock.patch(
+            "voice_input.text_ops.modifiers_pressed", return_value=True
+        ), mock.patch(
+            "voice_input.text_ops.pressed_modifier_vks", return_value=[0x11]
+        ), mock.patch(
+            "voice_input.text_ops.release_pressed_modifiers"
+        ) as release:
+            injector = TextInjector(
+                "live",
+                backend=backend,
+                sleep_fn=lambda _dt: None,
+                monotonic_fn=iter([0.0, 2.0]).__next__,
+            )
+            injector.update("текст", final=True)
+        release.assert_called_once_with([0x11])
+        self.assertEqual(backend.text, "текст")
+
     def test_failed_type_after_successful_backspace_keeps_prefix(self) -> None:
         class FailingBackend(FakeBackend):
             def __init__(self) -> None:
