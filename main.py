@@ -16,7 +16,12 @@ from dataclasses import replace
 from pathlib import Path
 
 from voice_input.app import VoiceInputApp
-from voice_input.config import BASE_DIR, DEFAULT_CONFIG_PATH, load_config, save_input_device
+from voice_input.config import (
+    BASE_DIR,
+    DEFAULT_CONFIG_PATH,
+    load_config_or_reset,
+    save_input_device,
+)
 
 log = logging.getLogger("voice_input")
 
@@ -133,11 +138,27 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         try:
-            config = load_config(args.config)
+            loaded = load_config_or_reset(args.config)
         except Exception as exc:  # noqa: BLE001
             log.exception("Ошибка чтения config.json")
-            _show_message(f"Ошибка в config.json:\n\n{exc}", "Голосовой ввод — ошибка настроек", error=True)
+            _show_message(
+                f"Не удалось прочитать или заменить config.json:\n\n{exc}",
+                "Голосовой ввод — ошибка настроек",
+                error=True,
+            )
             return 2
+
+        config = loaded.config
+        if loaded.recovered:
+            _show_message(
+                "Файл настроек не подошёл, поэтому перенесён как неактуальный:\n"
+                f"{loaded.backup_path}\n\n"
+                "Причина:\n"
+                f"{loaded.error}\n\n"
+                "На его месте создан новый config.json с настройками по умолчанию.",
+                "Голосовой ввод — настройки сброшены",
+                error=False,
+            )
 
         if not config.input_device_configured:
             if sys.stdin is None or sys.stdout is None:

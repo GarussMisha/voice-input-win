@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = BASE_DIR / "config.json"
+
+log = logging.getLogger("voice_input")
 
 DEFAULTS: dict[str, Any] = {
     "model_dir": "models/sherpa-onnx-streaming-zipformer-small-ru-vosk-int8-2025-08-16",
@@ -213,6 +217,79 @@ def load_config(path: Path | str | None = None) -> Config:
     )
 
 
+def _write_json_atomic(cfg_path: Path, raw: dict[str, Any]) -> Path:
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cfg_path.with_name(cfg_path.name + ".tmp")
+    tmp.write_text(
+        json.dumps(raw, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    tmp.replace(cfg_path)
+    return cfg_path
+
+
+def create_default_config(path: Path | str | None = None) -> Path:
+    """Создаёт config.json со всеми настройками по умолчанию."""
+    cfg_path = Path(path) if path else DEFAULT_CONFIG_PATH
+    return _write_json_atomic(cfg_path, dict(DEFAULTS))
+
+
+def _move_invalid_config(cfg_path: Path) -> Path:
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    backup = cfg_path.with_name(
+        f"{cfg_path.stem}.invalid-{timestamp}{cfg_path.suffix}"
+    )
+    counter = 1
+    while backup.exists():
+        backup = cfg_path.with_name(
+            f"{cfg_path.stem}.invalid-{timestamp}-{counter}{cfg_path.suffix}"
+        )
+        counter += 1
+    cfg_path.replace(backup)
+    return backup
+
+
+@dataclass(frozen=True)
+class ConfigLoadResult:
+    config: Config
+    backup_path: Path | None = None
+    error: str | None = None
+
+    @property
+    def recovered(self) -> bool:
+        return self.backup_path is not None
+
+
+def load_config_or_reset(path: Path | str | None = None) -> ConfigLoadResult:
+    """Загружает config.json; если он не подходит, откладывает его и создаёт дефолтный.
+
+    Непригодный файл (битый JSON, неверные типы/значения) переносится рядом в
+    ``*.invalid-YYYYMMDD-HHMMSS.json``, после чего на его месте создаётся новый
+    config.json с настройками по умолчанию. Возвращает результат загрузки с путём
+    к резервной копии и текстом исходной ошибки.
+    """
+    cfg_path = Path(path) if path else DEFAULT_CONFIG_PATH
+    try:
+        return ConfigLoadResult(load_config(cfg_path))
+    except ValueError as exc:
+        if not cfg_path.exists():
+            raise
+        backup = _move_invalid_config(cfg_path)
+        create_default_config(cfg_path)
+        log.warning(
+            "Файл настроек %s не подошёл (%s) — перенесён в %s; "
+            "создан новый config.json с настройками по умолчанию.",
+            cfg_path,
+            exc,
+            backup,
+        )
+        return ConfigLoadResult(
+            load_config(cfg_path),
+            backup_path=backup,
+            error=str(exc),
+        )
+
+
 def save_config_value(path: Path | str | None, key: str, value: Any) -> Path:
     """Атомарно записывает одно поле в config.json, сохраняя остальные поля."""
     cfg_path = Path(path) if path else DEFAULT_CONFIG_PATH
@@ -226,14 +303,7 @@ def save_config_value(path: Path | str | None, key: str, value: Any) -> Path:
             raise ValueError(f"{cfg_path}: ожидался JSON-объект")
         raw = loaded
     raw[key] = value
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cfg_path.with_name(cfg_path.name + ".tmp")
-    tmp.write_text(
-        json.dumps(raw, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    tmp.replace(cfg_path)
-    return cfg_path
+    return _write_json_atomic(cfg_path, raw)
 
 
 def save_input_device(path: Path | str | None, index: int | str) -> Path:

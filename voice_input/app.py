@@ -21,6 +21,7 @@ from .config import (
     REFINER_LANGUAGES,
     Config,
     load_config,
+    load_config_or_reset,
     save_config_value,
     save_input_device,
 )
@@ -807,5 +808,5 @@ class VoiceInputApp:
 
 
 def create_app(config_path: str | Path | None = None) -> VoiceInputApp:
-    cfg = load_config(config_path)
+    cfg = load_config_or_reset(config_path).config
     return VoiceInputApp(cfg, config_path=config_path or DEFAULT_CONFIG_PATH)

@@ -10,7 +10,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from voice_input.config import load_config, save_input_device
+from voice_input.config import (
+    DEFAULTS,
+    load_config,
+    load_config_or_reset,
+    save_input_device,
+)
 from voice_input.hotkeys import MOD_ALT, parse_hotkey
 
 
@@ -140,6 +145,76 @@ class ConfigTests(unittest.TestCase):
             path = self._write(Path(tmp), {"capture_samplerate": 48000})
             cfg = load_config(path)
             self.assertFalse(hasattr(cfg, "capture_samplerate"))
+
+    def test_invalid_config_is_moved_aside_and_default_created(self) -> None:
+        cases = [
+            ("broken.json", "{не json"),
+            ("bad_value.json", json.dumps({"insert_mode": "telepathy"})),
+            ("not_object.json", "[]"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, content in cases:
+                with self.subTest(name=name):
+                    directory = Path(tmp) / name
+                    directory.mkdir()
+                    path = directory / "config.json"
+                    path.write_text(content, encoding="utf-8")
+                    with self.assertLogs("voice_input", level="WARNING") as captured:
+                        result = load_config_or_reset(path)
+                    self.assertTrue(result.recovered)
+                    self.assertEqual(result.error is not None, True)
+                    self.assertIsNotNone(result.backup_path)
+                    assert result.backup_path is not None
+                    self.assertTrue(result.backup_path.exists())
+                    self.assertEqual(
+                        result.backup_path.read_text(encoding="utf-8"), content
+                    )
+                    self.assertEqual(
+                        result.backup_path.name.startswith("config.invalid-"), True
+                    )
+                    self.assertTrue(path.exists())
+                    self.assertEqual(
+                        json.loads(path.read_text(encoding="utf-8")), DEFAULTS
+                    )
+                    self.assertEqual(result.config.insert_mode, "live")
+                    self.assertEqual(result.config.input_gain, 1.0)
+                    self.assertIn("перенесён", "\n".join(captured.output))
+
+    def test_invalid_config_backups_do_not_overwrite_each_other(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            for index in range(2):
+                path.write_text(f"{{broken {index}", encoding="utf-8")
+                with self.assertLogs("voice_input", level="WARNING"):
+                    result = load_config_or_reset(path)
+                self.assertTrue(result.recovered)
+            backups = sorted(Path(tmp).glob("config.invalid-*.json"))
+            self.assertEqual(len(backups), 2)
+            self.assertEqual(
+                sorted(p.read_text(encoding="utf-8") for p in backups),
+                ["{broken 0", "{broken 1"],
+            )
+
+    def test_load_config_or_reset_keeps_valid_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write(Path(tmp), {"input_gain": 2.5, "hotkey": "f9"})
+            original = path.read_text(encoding="utf-8")
+            result = load_config_or_reset(path)
+            self.assertFalse(result.recovered)
+            self.assertIsNone(result.backup_path)
+            self.assertIsNone(result.error)
+            self.assertEqual(result.config.input_gain, 2.5)
+            self.assertEqual(result.config.hotkey, "f9")
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+            self.assertEqual(list(Path(tmp).glob("config.invalid-*")), [])
+
+    def test_load_config_or_reset_missing_file_returns_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            result = load_config_or_reset(path)
+            self.assertFalse(result.recovered)
+            self.assertFalse(path.exists())
+            self.assertEqual(result.config.insert_mode, "live")
 
     def test_invalid_values(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
